@@ -1,10 +1,9 @@
 # syntax=docker/dockerfile:1.29@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
-# Renovate refreshes the digest; CI verifies its Chainguard signature before building on it.
+# The digest is refreshed by hand in release passes; CI verifies its Chainguard signature before building on it.
 # `apk upgrade` below still refreshes packages on every rebuild.
 ARG WOLFI_IMAGE=cgr.dev/chainguard/wolfi-base:latest@sha256:bfabb3bc945076de490603cd5bd0592c5cc1ae32b5f98450816754a08bd0ab3b
 # Vendored components compiled from source. Declared here so the runtime stage can record them
 # in OCI labels; the stages that use them redeclare them.
-# renovate: datasource=github-tags depName=fluent/fluent-bit
 ARG FLUENT_BIT_VERSION=5.2.1
 # sha256 of the codeload tarball: update it by hand in the same PR as the version.
 ARG FLUENT_BIT_SHA256=c0673382fdbf220a35216dbe70521333e0d1f1da9acc70a76dc3f765b4ab1d08
