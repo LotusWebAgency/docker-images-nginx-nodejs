@@ -18,10 +18,12 @@ Every build (pull request, merge to `main`, weekly rebuild) runs the shared pipe
 - `tests.sh` runs against the built image. Publishing waits for it.
 - A Trivy scan fails the build on any fixable CRITICAL or HIGH finding before an image can
   be published. Two further gates fail on any finding in CISA's Known Exploited
-  Vulnerabilities catalog, fixable or not, and on AGPL-licensed packages.
+  Vulnerabilities catalog, fixable or not, and on AGPL-licensed packages. Findings accepted
+  rather than fixed are recorded in a root `.trivyignore` with a reason and an expiry date. It
+  currently accepts four Node 24 CVEs (nodejs-24 24.22.3-r2; fixed in Node 24.24.0, which
+  Wolfi has not packaged yet) until 2026-12-28.
 - Before the build, a `verify-base` job checks the Cosign signature of the pinned Wolfi base
-  digest against Chainguard's release workflow identity. Findings accepted rather than fixed would be recorded in a root
-  `.trivyignore` with a reason; the repository has none today.
+  digest against Chainguard's release workflow identity.
 - Pull requests build, test and scan without publishing. Only a merge to `main` publishes.
 - Published digests carry an SBOM, max-mode SLSA provenance and a keyless Cosign signature.
 
