@@ -624,3 +624,4 @@ Security reports: [SECURITY.md](SECURITY.md). Tag lifecycle and rebuild cadence:
 
 Packaging in this repository is MIT licensed, see [LICENSE](LICENSE). Node.js, Nginx,
 ngx_brotli, headers-more, s6, Fluent Bit and the other bundled software keep their own upstream licenses.
+
