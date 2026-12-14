@@ -1,0 +1,5 @@
+# nodejs-24 24.22.3-r2 (Node 24 legs only): fixed in Node 24.24.0, no Wolfi package yet. Remove when Wolfi ships nodejs-24 >= 24.24.0; re-check by the expiry date.
+CVE-2026-143941 exp:2026-12-28
+CVE-2026-143942 exp:2026-12-28
+CVE-2026-143943 exp:2026-12-28
+CVE-2026-143948 exp:2026-12-28

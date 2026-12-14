@@ -51,7 +51,7 @@ follows Wolfi's current package for it, whatever its upstream release status.
 ## Floating packages
 
 Node.js (within the chosen major), npm, Nginx and s6 are unversioned, and the Wolfi base
-digest moves whenever Renovate merges a refresh. A rebuild takes whatever Wolfi currently
+digest moves whenever a release pass refreshes it. A rebuild takes whatever Wolfi currently
 ships, so a tag can change minor or patch version without a change in this repository.
 Nothing publishes unless `tests.sh` and the Trivy gates pass first, but that is a check on the
 new build, not a promise of compatibility with your application.

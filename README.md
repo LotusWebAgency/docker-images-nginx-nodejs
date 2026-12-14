@@ -62,8 +62,8 @@ the image does not run.
 
 Each major tag follows the matching Wolfi `nodejs-<major>` package, so minor and patch
 releases arrive with rebuilds and the major never changes under a major tag. Nginx floats
-(`apk upgrade` runs on every rebuild); the Wolfi base is pinned by digest, which Renovate
-refreshes after CI verifies Chainguard's signature. `latest` moves to a newer major when one is added here, so
+(`apk upgrade` runs on every rebuild); the Wolfi base is pinned by digest, which is
+refreshed by hand in release passes after CI verifies Chainguard's signature. `latest` moves to a newer major when one is added here, so
 production images should name a major (`24`) or, better, a `<major.minor>` tag or digest:
 
 ```dockerfile
@@ -78,7 +78,7 @@ keyless Cosign signature. See [Security and provenance](#security-and-provenance
 ## What is inside
 
 - **Wolfi** base (`cgr.dev/chainguard/wolfi-base`), pinned by digest in the Dockerfile and
-  refreshed by Renovate after CI verifies its Chainguard signature. Node.js 24 or 26 comes
+  refreshed by hand in release passes after CI verifies its Chainguard signature. Node.js 24 or 26 comes
   from the Wolfi `nodejs-<major>` package; `apk upgrade` runs on every rebuild.
 - **Nginx** (Wolfi `nginx-mainline`) with the **ngx_brotli** filter and static modules.
   ngx_brotli is built from a pinned upstream commit, checked by SHA-256, against the

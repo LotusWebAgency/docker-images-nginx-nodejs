@@ -36,7 +36,7 @@ cosign verify \
   lotuswebagency/nginx-nodejs:latest
 ```
 
-The Wolfi base is pinned by digest and refreshed by Renovate. The weekly rebuild runs
+The Wolfi base is pinned by digest and refreshed by hand in release passes. The weekly rebuild runs
 `apk upgrade` and picks up new Wolfi packages. Node.js and Nginx float with the Wolfi
 packages, so a rebuild can bring a new Node version. Pin a `<major.minor>` tag or a digest if you need
 a fixed one.
