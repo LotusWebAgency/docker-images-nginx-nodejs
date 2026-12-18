@@ -1,12 +1,12 @@
 # syntax=docker/dockerfile:1.29@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
 # The digest is refreshed by hand in release passes; CI verifies its Chainguard signature before building on it.
 # `apk upgrade` below still refreshes packages on every rebuild.
-ARG WOLFI_IMAGE=cgr.dev/chainguard/wolfi-base:latest@sha256:bfabb3bc945076de490603cd5bd0592c5cc1ae32b5f98450816754a08bd0ab3b
+ARG WOLFI_IMAGE=cgr.dev/chainguard/wolfi-base:latest@sha256:a3d83c66a74e1b56efd55040a69a92e1f7b6d23176636e404379be291b7902f2
 # Vendored components compiled from source. Declared here so the runtime stage can record them
 # in OCI labels; the stages that use them redeclare them.
-ARG FLUENT_BIT_VERSION=5.2.1
+ARG FLUENT_BIT_VERSION=5.2.2
 # sha256 of the codeload tarball: update it by hand in the same PR as the version.
-ARG FLUENT_BIT_SHA256=c0673382fdbf220a35216dbe70521333e0d1f1da9acc70a76dc3f765b4ab1d08
+ARG FLUENT_BIT_SHA256=197b4a9ed7a0ca75ad7aa3cf19f376b3b1191b8d1d8ff215f85f6ebcbec411c2
 ARG NGX_BROTLI_COMMIT=53e0fb55f250f48fe80c0ddbf6c0f7103cdbaae1
 ARG NGX_BROTLI_SHA256=27a4352dae4ba4922f9f013f3f0d02359aceeef2701872efa42849c3ba05457a
 # headers-more v0.42: more_set_headers replaces a header instead of appending, which add_header
