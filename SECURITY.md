@@ -13,7 +13,7 @@ No response-time guarantee is made. A fix ships as a rebuild of the current tags
 ## What is automated
 
 Every build (pull request, merge to `main`, weekly rebuild) runs the shared pipeline in
-[LotusWebAgency/docker-workflows](https://github.com/LotusWebAgency/docker-workflows):
+[LotusWebAgency/docker-images-workflows](https://github.com/LotusWebAgency/docker-images-workflows):
 
 - `tests.sh` runs against the built image. Publishing waits for it.
 - A Trivy scan fails the build on any fixable CRITICAL or HIGH finding before an image can
@@ -33,10 +33,12 @@ Verify what you pulled:
 # The signing identity is the shared build workflow; the second flag ties it to this repo.
 cosign verify \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-  --certificate-identity-regexp '^https://github\.com/LotusWebAgency/docker-workflows/\.github/workflows/build-image\.yml@' \
-  --certificate-github-workflow-repository LotusWebAgency/nginx-nodejs \
+  --certificate-identity-regexp '^https://github\.com/LotusWebAgency/docker-images-workflows/\.github/workflows/build-image\.yml@' \
+  --certificate-github-workflow-repository LotusWebAgency/docker-images-nginx-nodejs \
   lotuswebagency/nginx-nodejs:latest
 ```
+
+Images built before 2026-12-21 were signed under the previous repository names. Verify them with `--certificate-identity-regexp '^https://github\.com/LotusWebAgency/docker-workflows/\.github/workflows/build-image\.yml@'` and `--certificate-github-workflow-repository LotusWebAgency/nginx-nodejs`.
 
 The Wolfi base is pinned by digest and refreshed by hand in release passes. The weekly rebuild runs
 `apk upgrade` and picks up new Wolfi packages. Node.js and Nginx float with the Wolfi
