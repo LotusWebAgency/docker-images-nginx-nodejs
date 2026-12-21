@@ -120,5 +120,5 @@ request and covered by `tests.sh`.
 ## Getting help
 
 Open an issue at
-[github.com/LotusWebAgency/nginx-nodejs/issues](https://github.com/LotusWebAgency/nginx-nodejs/issues).
+[github.com/LotusWebAgency/docker-images-nginx-nodejs/issues](https://github.com/LotusWebAgency/docker-images-nginx-nodejs/issues).
 Security reports go through [SECURITY.md](SECURITY.md) instead.

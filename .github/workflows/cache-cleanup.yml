@@ -14,7 +14,7 @@ permissions: {}
 
 jobs:
   cleanup:
-    uses: LotusWebAgency/docker-workflows/.github/workflows/cache-cleanup.yml@v1
+    uses: LotusWebAgency/docker-images-workflows/.github/workflows/cache-cleanup.yml@v1
     permissions:
       actions: write
       contents: read

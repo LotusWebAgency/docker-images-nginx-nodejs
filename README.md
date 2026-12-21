@@ -6,7 +6,7 @@ sanitized logs that can ship to Loki through an optional Fluent Bit collector. Y
 application code, framework tooling, assets and deployment CI stay in your own project.
 
 Docker Hub: [`lotuswebagency/nginx-nodejs`](https://hub.docker.com/r/lotuswebagency/nginx-nodejs).
-Source: [github.com/LotusWebAgency/nginx-nodejs](https://github.com/LotusWebAgency/nginx-nodejs).
+Source: [github.com/LotusWebAgency/docker-images-nginx-nodejs](https://github.com/LotusWebAgency/docker-images-nginx-nodejs).
 Built on Wolfi, like [`lotuswebagency/php`](https://hub.docker.com/r/lotuswebagency/php).
 
 ```dockerfile
@@ -500,10 +500,12 @@ Verify what you pulled:
 # The signing identity is the shared build workflow; the second flag ties it to this repo.
 cosign verify \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-  --certificate-identity-regexp '^https://github\.com/LotusWebAgency/docker-workflows/\.github/workflows/build-image\.yml@' \
-  --certificate-github-workflow-repository LotusWebAgency/nginx-nodejs \
+  --certificate-identity-regexp '^https://github\.com/LotusWebAgency/docker-images-workflows/\.github/workflows/build-image\.yml@' \
+  --certificate-github-workflow-repository LotusWebAgency/docker-images-nginx-nodejs \
   lotuswebagency/nginx-nodejs:latest
 ```
+
+Images built before 2026-12-21 were signed under the previous repository names. Verify them with `--certificate-identity-regexp '^https://github\.com/LotusWebAgency/docker-workflows/\.github/workflows/build-image\.yml@'` and `--certificate-github-workflow-repository LotusWebAgency/nginx-nodejs`.
 
 Trivy reads the APK database, so it does not see Fluent Bit, ngx_brotli and headers-more,
 which are compiled from source. Their versions are recorded in the image labels
@@ -513,7 +515,7 @@ which are compiled from source. Their versions are recorded in the image labels
 ## CI
 
 `.github/workflows/ci.yml` is a thin caller of the shared reusable workflow in
-[`LotusWebAgency/docker-workflows`](https://github.com/LotusWebAgency/docker-workflows), pinned to
+[`LotusWebAgency/docker-images-workflows`](https://github.com/LotusWebAgency/docker-images-workflows), pinned to
 `@v1`, with a matrix of two Node.js majors (24, 26) by two targets (`runtime`, `builder`):
 four builds, each tested with `NODE_MAJOR` set so the image must run that major.
 
@@ -604,21 +606,26 @@ packages.
 
 ## Related images
 
+The Lotus Web Agency image family on Docker Hub:
+
 | Image | What it does |
 |---|---|
-| [`dementev/angie`](https://hub.docker.com/r/dementev/angie) — [source](https://github.com/vdementev/angie-docker) | Public-facing reverse proxy and TLS terminator — Angie, the nginx fork, with brotli, zstd and cache-purge |
-| [`dementev/nginx`](https://hub.docker.com/r/dementev/nginx) — [source](https://github.com/vdementev/nginx-docker) | Static sites and SPAs behind that proxy — brotli/zstd siblings, Prometheus stub_status |
-| [`lotuswebagency/php`](https://hub.docker.com/r/lotuswebagency/php) — [source](https://github.com/LotusWebAgency/php) | PHP 7.0 → 8.5 compiled from source on Wolfi, hardened and signed — successor to the deprecated `dementev/php-fpm-with-ext` |
-| **[`lotuswebagency/nginx-nodejs`](https://hub.docker.com/r/lotuswebagency/nginx-nodejs)** — this image | Rootless Node.js runtime behind Nginx, with sanitized logs and optional Loki delivery |
-| [`lotuswebagency/mysql-percona`](https://hub.docker.com/r/lotuswebagency/mysql-percona) — [source](https://github.com/LotusWebAgency/mysql-percona) | Percona Server for MySQL 8.4 and 9.7 LTS with XtraBackup, compiled from source with PGO and hardened — the from-source successor to `dementev/mysql-percona` |
-| [`dementev/mysql-percona`](https://hub.docker.com/r/dementev/mysql-percona) — [source](https://github.com/vdementev/mysql-percona-docker) | Percona Server for MySQL 8.4 LTS, XtraBackup built in, no root inside |
-| [`dementev/adminer`](https://hub.docker.com/r/dementev/adminer) — [source](https://github.com/vdementev/adminer-docker) | Adminer 6 with every driver it supports, for reaching any of the above |
+| [`lotuswebagency/php`](https://hub.docker.com/r/lotuswebagency/php) — [source](https://github.com/LotusWebAgency/docker-images-php) | PHP 7.0 to 8.5 compiled from source on Wolfi, hardened and signed |
+| [`lotuswebagency/mysql-percona`](https://hub.docker.com/r/lotuswebagency/mysql-percona) — [source](https://github.com/LotusWebAgency/docker-images-mysql-percona) | Percona Server for MySQL 8.4 and 9.7 LTS with XtraBackup, compiled from source with PGO and hardened |
+| [`lotuswebagency/nginx-nodejs`](https://hub.docker.com/r/lotuswebagency/nginx-nodejs) — [source](https://github.com/LotusWebAgency/docker-images-nginx-nodejs) | Rootless Node.js runtime behind Nginx, with sanitized logs and optional Loki delivery |
+| [`lotuswebagency/angie`](https://hub.docker.com/r/lotuswebagency/angie) — [source](https://github.com/LotusWebAgency/docker-images-angie) | Public-facing reverse proxy and TLS terminator: Angie, the nginx fork, with brotli, zstd and cache-purge |
+| [`lotuswebagency/nginx`](https://hub.docker.com/r/lotuswebagency/nginx) — [source](https://github.com/LotusWebAgency/docker-images-nginx) | nginx mainline for static sites and SPAs behind that proxy |
+| [`lotuswebagency/adminer`](https://hub.docker.com/r/lotuswebagency/adminer) — [source](https://github.com/LotusWebAgency/docker-images-adminer) | Adminer 6 with ten database drivers and native dumps and restores, for reaching the databases above |
+| [`lotuswebagency/deploy`](https://hub.docker.com/r/lotuswebagency/deploy) — [source](https://github.com/LotusWebAgency/docker-images-deploy) | Docker CLI, buildx, compose, ssh, rsync and friends for CI and deploy jobs, with an sshd sidecar mode |
+| [`lotuswebagency/postgres`](https://hub.docker.com/r/lotuswebagency/postgres) — [source](https://github.com/LotusWebAgency/docker-images-postgres) | Percona Server for PostgreSQL 19 compiled from source on Wolfi, with pgvector, pg_cron and pg_tde, a drop-in for the official image |
+
+Built by [Lotus Web Agency](https://lotuswebagency.com) and [Vasilii Dementev](https://vasiliidementev.com).
 
 ## Maintainer and license
 
 Built and maintained by [Vasilii Dementev](https://vasiliidementev.com) at
 [Lotus Web Agency](https://lotuswebagency.com). Issues and pull requests:
-[github.com/LotusWebAgency/nginx-nodejs](https://github.com/LotusWebAgency/nginx-nodejs).
+[github.com/LotusWebAgency/docker-images-nginx-nodejs](https://github.com/LotusWebAgency/docker-images-nginx-nodejs).
 Security reports: [SECURITY.md](SECURITY.md). Tag lifecycle and rebuild cadence:
 [SUPPORT.md](SUPPORT.md).
 
