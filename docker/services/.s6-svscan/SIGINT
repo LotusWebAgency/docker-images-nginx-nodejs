@@ -1,3 +1,5 @@
 #!/bin/sh
+# Nginx stops accepting and drains first, while the app still answers; its timeout-kill bounds the wait.
 touch /run/nginx-nodejs/stopping
+s6-svc -wD -T 16000 -d /run/nginx-nodejs/service/nginx
 exec s6-svscanctl -t /run/nginx-nodejs/service
