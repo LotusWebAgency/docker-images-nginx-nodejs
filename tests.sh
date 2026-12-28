@@ -266,6 +266,7 @@ import v8 from 'node:v8';
 // Next.js renames itself like this, which changes the process name the kernel reports.
 process.title = 'next-server (v15.0.0)';
 if (process.env.FIXTURE_IGNORE_SIGTERM) process.on('SIGTERM', () => {});
+if (process.env.FIXTURE_LOG_SIGTERM) process.on('SIGTERM', () => { console.error('fixture handled SIGTERM'); process.exit(0); });
 const chunk = Buffer.alloc(65536, 'x');
 const port = Number(process.env.PORT);
 let connections = 0;
@@ -348,6 +349,8 @@ const server = createServer((request, response) => {
 });
 server.on('connection', () => { connections += 1; });
 server.on('upgrade', (request, socket) => {
+  socket.on('error', () => {});
+  if (request.url === '/hold') return socket.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n');
   socket.end('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\nupgraded');
 });
 server.listen(port, process.env.HOST);
@@ -404,13 +407,14 @@ fi
 check "scrubber: ordinary words and host:port URLs are kept" \
     docker run --rm --init --network none --label "$LABEL" --entrypoint /usr/bin/timeout "$IMAGE" 20 node --input-type=module -e "
 import { scrub } from '/etc/nginx-nodejs/scrub.mjs';
-const line = 'keyboard layout loaded, session expired for the compass at http://cdn:8080/img@2x and http://host/@scope/pkg';
-process.exit(scrub(line) === line ? 0 : 1);"
+const lines = ['keyboard layout loaded, session expired for the compass at http://cdn:8080/img@2x and http://host/@scope/pkg',
+  'at Session.run (/app/session.js:12:3)', 'session: 5 active'];
+process.exit(lines.every(line => scrub(line) === line) ? 0 : 1);"
 check "scrubber: header values, extra secret names and URL passwords are removed" \
     docker run --rm --init --network none --label "$LABEL" --entrypoint /usr/bin/timeout "$IMAGE" 20 node --input-type=module -e "
 import { scrub } from '/etc/nginx-nodejs/scrub.mjs';
 const lines = ['Authorization: Token CANARY', 'Proxy-Authorization: Digest a=1, response=CANARY', 'Cookie: theme=dark; sid=CANARY', 'Set-Cookie: a=1, b=CANARY; Path=/',
-  '{\"authorization\":\"Token CANARY\"}', 'passwd=CANARY', 'pwd: CANARY', 'session=CANARY', 'db_credential=CANARY', 'x://u:pa/CANARY@db/x', 'x://u:p@CANARY@cache:6379', 'x://u:p?CANARY@db', 'x://me@example.com:CANARY@db'];
+  '{\"authorization\":\"Token CANARY\"}', 'passwd=CANARY', 'pwd: CANARY', 'session=CANARY', 'session: \\'CANARY\\'', '{\"session\":\"CANARY\"}', 'sessionId: CANARY', 'PHP_SESSION_ID=CANARY', 'db_credential=CANARY', 'x://u:pa/CANARY@db/x', 'x://u:p@CANARY@cache:6379', 'x://u:p?CANARY@db', 'x://me@example.com:CANARY@db'];
 process.exit(lines.some(line => scrub(line).includes('CANARY')) ? 1 : 0);"
 check "scrubber: hostile lines are handled quickly" \
     docker run --rm --init --network none --label "$LABEL" --entrypoint /usr/bin/timeout "$IMAGE" 20 node --input-type=module -e "
@@ -454,7 +458,8 @@ expect ".mjs is served as JavaScript" "$app" '.headers["content-type"] == "appli
 expect ".apk has the Android package type" "$app" '.headers["content-type"] == "application/vnd.android.package-archive"' GET /app.apk
 expect "/.well-known/ static file is served" "$app" '.status == 200 and (.body | startswith("Contact:"))' GET /.well-known/security.txt
 expect "/.well-known/ without a file reaches Node" "$app" '.status == 404 and .body == "not found"' GET /.well-known/acme-challenge/token
-for path in /.well-known/.secret /.well-known /docs/.well-known/security.txt /assets/src/x.js /node_modules/pkg/index.js; do
+for path in /.well-known/.secret /.well-known /docs/.well-known/security.txt /assets/src/x.js /node_modules/pkg/index.js \
+    /nl%0a/.env /.well-known/%0a/.env /assets/%0a/src/x.js; do
     expect "blocked by Nginx: $path" "$app" '.status == 404 and .body != "not found"' GET "$path"
 done
 expect "application route with a cache segment reaches Node" "$app" '.status == 200 and .body == "app route"' GET /api/cache/status
@@ -741,6 +746,45 @@ took=$(($(date +%s) - started))
 check "shutdown: a hung request and an app ignoring SIGTERM still stop in time (${took} s)" test "$took" -lt 40
 check "shutdown, stubborn app: stops with status 0" test "$(exit_code "$stubborn")" = 0
 docker rm -f "$inflight" "$stubborn" >/dev/null
+
+# Docker's default stop timeout (10 s) with a WebSocket open, for an app that handles SIGTERM.
+held="$(stopping_app -e FIXTURE_LOG_SIGTERM=1)"
+check "shutdown, open WebSocket: healthcheck passes" wait_healthy "$held"
+holder="$(docker run -d --init --network "container:$held" --label "$LABEL" --entrypoint node "$IMAGE" -e "
+require('node:http').request({ host: '127.0.0.1', port: 8080, path: '/hold', headers: { Connection: 'Upgrade', Upgrade: 'websocket' } })
+  .on('upgrade', (response, socket) => { socket.on('error', () => {}); console.log('open'); })
+  .end();
+setInterval(() => {}, 1000);")"
+wait_log "$holder" open || not_ok "shutdown: WebSocket opened"
+docker stop -t 10 "$held" >/dev/null
+check "shutdown: with a WebSocket open, stops within 10 s with status 0" test "$(exit_code "$held")" = 0
+check "shutdown: the app's SIGTERM handler ran" grep -q 'fixture handled SIGTERM' <<<"$(docker logs "$held" 2>&1)"
+docker rm -f "$holder" "$held" >/dev/null
+
+# ------------------------------------------------------- killed Nginx master
+crashed="$(stopping_app)"
+check "killed master: healthcheck passes before" wait_healthy "$crashed"
+docker exec "$crashed" sh -c 'kill -9 "$(ps -o pid,args | awk "/nginx: master/ && !/awk/ { print \$1 }")"'
+check "a killed Nginx master stops the container with status 1, orphaned workers included" \
+    test "$(exit_code "$crashed")" = 1
+docker rm -f "$crashed" >/dev/null
+
+# --------------------------------------------------------- derived nginx.conf
+# The nginx.conf of the earlier image, as a derived image may still ship it, with its body limit edited.
+sed 's/client_max_body_size 51m;/client_max_body_size 1m;/' "$(dirname "$0")/tests/nginx.published.conf" > "$fixture/nginx.earlier.conf"
+printf 'no_such_directive;\n' > "$fixture/nginx.broken.conf"
+chmod a+r "$fixture/nginx.earlier.conf" "$fixture/nginx.broken.conf"
+earlier="$(stopping_app -v "$fixture/nginx.earlier.conf:/etc/nginx-nodejs/nginx.conf:ro")"
+check "derived nginx.conf: healthcheck passes" wait_healthy "$earlier"
+expect "derived nginx.conf: proxies with the current proxy.conf" "$earlier" \
+    '.body | fromjson | .headers."x-forwarded-host" == "127.0.0.1:8080"' GET /echo
+expect "derived nginx.conf: its own client_max_body_size applies" "$earlier" '.status == 413' POST /upload '{"Content-Length":"2097152"}'
+docker rm -f "$earlier" >/dev/null
+code=0
+output="$(timeout 60 docker run --rm --init --network none --label "$LABEL" \
+    -v "$fixture/nginx.broken.conf:/etc/nginx-nodejs/nginx.conf:ro" "$IMAGE" 2>&1)" || code=$?
+check "a broken nginx.conf exits 78" test "$code" = 78
+check "a broken nginx.conf prints Nginx's own error" grep -q 'unknown directive "no_such_directive"' <<<"$output"
 
 # ------------------------------------------------------- config validation
 for args in "-e NODE_PORT=8080 $IMAGE" "-e RUNTIME_MODE=staging $IMAGE" "$IMAGE sh -c true" \

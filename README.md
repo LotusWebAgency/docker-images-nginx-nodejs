@@ -329,7 +329,7 @@ variables are visible to your application. See [Send to Loki](#send-to-loki) for
 | `LOG_SERVICE` | `nginx-nodejs` | Service name in log events, the collector filter and the Loki `service` label |
 | `PUBLIC_SCHEME` | `http` | `http` or `https`. Sent to Node as `X-Forwarded-Proto` |
 | `INGRESS_TRUSTED_IPS` | empty | Comma-separated IPs or CIDRs of trusted ingress proxies. None are trusted by default |
-| `NGINX_CLIENT_MAX_BODY_SIZE` | `51m` | Largest request body, as a positive number of bytes or with a `k`, `m` or `g` suffix. See [Memory and tmpfs](#memory-and-tmpfs) |
+| `NGINX_CLIENT_MAX_BODY_SIZE` | `51m` | Largest request body, as a positive number of bytes or with a `k`, `m` or `g` suffix; overrides `client_max_body_size` in `nginx.conf`. See [Memory and tmpfs](#memory-and-tmpfs) |
 | `NGINX_WORKER_PROCESSES` | from the CPU limit | Integer 1 to 64, or `auto`. Unset: `ceil(quota / period)` from cgroup v2 `cpu.max` (so `--cpus 1.5` gives 2), capped at the CPUs the container may use; with no quota, all of them |
 | `NGINX_WORKER_CONNECTIONS` | `4096` | Integer 64 to 65535. `worker_rlimit_nofile` is set to twice this plus 256, within the hard limit |
 | `NODE_MAX_OLD_SPACE_SIZE` | derived | Integer MB (at least 16) or `off`. Sets `--max-old-space-size` for the application only. Unset: with a cgroup v2 memory limit, (limit - 160 MB) x 0.75, where 160 MB is the allowance for Nginx and the helper processes (floor 64 MB; 512 MB gives 264 MB); with no limit, V8's default. Skipped when `NODE_OPTIONS` (any spelling, such as `--max_old_space_size`) or the command already sets the flag |
@@ -342,7 +342,9 @@ letters, digits and `_ . / -`, with no `..` component. Loki variables are listed
 
 Runtime configuration is generated in `/run/nginx-nodejs` at every start. To change the
 Nginx, proxy or route templates, edit the files under `/etc/nginx-nodejs` in a derived
-image, not the generated copies.
+image, not the generated copies. A derived `proxy.conf` or routes file keeps its own rules: copy
+the `X-Forwarded-Host`, `X-Forwarded-Port`, `X-Real-IP` and `Forwarded` lines into your
+`proxy.conf` to get the header handling described below.
 
 Nginx replaces the forwarded headers it sends to Node. `X-Forwarded-For` and `X-Real-IP` are
 the client address Nginx sees: the TCP peer, or, for peers in `INGRESS_TRUSTED_IPS`, the address
@@ -519,9 +521,12 @@ process. External Loki availability is not a health condition.
 
 If Node or Nginx exits, the container stops with exit code 1. If the collector fails, only
 the collector restarts, after 5 seconds. On `SIGTERM` Nginx first stops accepting connections
-and finishes the requests in flight, for up to 15 seconds, while Node keeps running. Then Node
-gets `SIGTERM`, with 15 seconds before a kill; the collector gets 10. Allow 45 seconds in total
-(`--stop-timeout 45`, `stop_grace_period: 45s`).
+and finishes the requests in flight while Node keeps running. After at most 5 seconds Node gets
+`SIGTERM` too, while Nginx keeps draining; each has 15 seconds before a kill, the collector 10.
+Requests longer than 5 seconds, streams and WebSockets therefore depend on your application's own
+`SIGTERM` handling: stop the server there and finish or close them. Without a handler Node exits
+at once. An application that exits promptly stops within Docker's default 10 seconds; allow 45
+(`--stop-timeout 45`, `stop_grace_period: 45s`) so that slower ones can finish.
 
 ## Security and provenance
 
@@ -588,7 +593,10 @@ Runtime checks:
 
 - Rootless UID 1000 and no setuid or setgid files.
 - The full healthcheck passes, also for an app that sets `process.title`.
-- In-flight requests complete on stop, and stopping stays within the documented time.
+- In-flight requests complete on stop, and stopping stays within the documented time, also with
+  an open WebSocket.
+- A killed Nginx master stops the container, and a derived `nginx.conf` from an earlier release
+  still works.
 - Ten unread downloads and ten stalled uploads under a 512 MB limit.
 - `dev` mode routing, `/.well-known/`, forwarded headers, MIME types, large response headers,
   body size limits and the app's `HOSTNAME`.
