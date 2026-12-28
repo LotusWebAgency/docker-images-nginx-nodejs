@@ -85,15 +85,15 @@ Three components are compiled in the Dockerfile rather than installed from a pac
 ## Platforms
 
 `linux/amd64` and `linux/arm64` are built from the same Dockerfile and published under the same
-tags. The CI gate (`tests.sh`, Trivy) runs against the amd64 build only. `linux/arm64` is
-checked with the same `tests.sh` under QEMU emulation before a release, not on native arm64
-hardware, and the CI does not test or scan it.
+tags. The full CI gate (`tests.sh`, Trivy) runs against the amd64 build. The `linux/arm64` build
+gets the `TESTS=smoke` subset under QEMU emulation, not on native arm64 hardware, and is not
+scanned.
 
 ## Patch cadence
 
 | Trigger | What happens |
 |---|---|
-| Pull request | Build, `tests.sh`, Trivy gate. Nothing is published. |
+| Pull request | Build, `tests.sh`, arm64 smoke, Trivy gate. Nothing is published. |
 | Merge to `main` | The same, then publish, SBOM, provenance, Cosign signature, and the Docker Hub description sync. |
 | Weekly rebuild | The same pipeline with no source change, to pick up new Wolfi packages. |
 | Fixable CRITICAL or HIGH finding | The build fails and nothing is published until it is fixed or accepted with a reason in `.trivyignore`. |
@@ -107,7 +107,7 @@ Not covered by automated tests, and so not claimed as verified:
 
 - Loki over TLS and with basic authentication against a real server. Delivery with bearer
   authentication and labels is tested against a mock server.
-- `linux/arm64` on native hardware, and any arm64 scan in CI.
+- `linux/arm64` on native hardware, the healthcheck under emulation, and any arm64 scan in CI.
 
 ## Breaking changes
 

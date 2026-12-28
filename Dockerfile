@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1.29@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
 # The digest is refreshed by hand in release passes; CI verifies its Chainguard signature before building on it.
 # `apk upgrade` below still refreshes packages on every rebuild.
-ARG WOLFI_IMAGE=cgr.dev/chainguard/wolfi-base:latest@sha256:a3d83c66a74e1b56efd55040a69a92e1f7b6d23176636e404379be291b7902f2
+ARG WOLFI_IMAGE=cgr.dev/chainguard/wolfi-base:latest@sha256:0832f44406b8c9adac5783a829e2cae1daa7a7f32f56e61135f13151995385fc
 # Vendored components compiled from source. Declared here so the runtime stage can record them
 # in OCI labels; the stages that use them redeclare them.
 ARG FLUENT_BIT_VERSION=5.2.2
@@ -166,6 +166,11 @@ COPY --from=nginx-brotli /build/headers-more/LICENSE /usr/share/licenses/headers
 RUN printf 'user node;\nerror_log stderr;\nload_module /usr/lib/nginx/modules/ngx_http_brotli_filter_module.so;\nload_module /usr/lib/nginx/modules/ngx_http_brotli_static_module.so;\nload_module /usr/lib/nginx/modules/ngx_http_headers_more_filter_module.so;\npid /tmp/nginx.pid;\nevents {}\nhttp {}\n' > /tmp/modules.conf \
     && nginx -t -e stderr -c /tmp/modules.conf \
     && rm /tmp/modules.conf
+# Types missing from the packaged mime.types; the greps fail the build if its layout changes.
+RUN sed -i -e 's|^\( *application/javascript  *\)js;|\1js mjs;|' \
+        -e 's|^}|    application/vnd.android.package-archive          apk;\n}|' /etc/nginx/mime.types \
+    && grep -q 'js mjs;' /etc/nginx/mime.types \
+    && grep -q 'package-archive  *apk;' /etc/nginx/mime.types
 COPY docker/ /etc/nginx-nodejs/
 COPY LICENSE /usr/share/licenses/nginx-nodejs/LICENSE
 COPY --chown=node:node examples/demo/ /usr/share/nginx-nodejs/demo/

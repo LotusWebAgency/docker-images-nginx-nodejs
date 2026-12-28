@@ -9,8 +9,9 @@ if [ "${NODE_OPTIONS+set}" = set ]; then
     unset NODE_OPTIONS
 fi
 node /etc/nginx-nodejs/configure.mjs "$@"
-if ! nginx -e /dev/null -t -c /run/nginx-nodejs/nginx.conf >/dev/null 2>&1; then
+if ! output="$(nginx -e stderr -t -c /run/nginx-nodejs/nginx.conf 2>&1)"; then
     echo 'Runtime configuration error: Nginx validation failed' >&2
+    printf '%s\n' "$output" >&2
     exit 78
 fi
 if ! node /etc/nginx-nodejs/process.mjs collector --validate >/dev/null 2>&1; then

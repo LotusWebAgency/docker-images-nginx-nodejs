@@ -4,6 +4,9 @@
 #   IMAGE=<ref> ./tests.sh                   runtime image
 #   IMAGE=<ref> TARGET=builder ./tests.sh    builder image
 #   NODE_MAJOR=<n>                           also assert the image runs that Node major
+#   TESTS=smoke                              the subset CI repeats for arm64 under QEMU: binaries,
+#                                            routing, compression, types, Loki delivery and a clean
+#                                            stop. The healthcheck (750 ms timeouts) is left out.
 #
 # Every container runs with --network none: requests are made from inside the
 # container, and the Loki mock listens on the container's own loopback.
@@ -14,6 +17,8 @@ set -euo pipefail
 IMAGE="${IMAGE:?set IMAGE to the image under test}"
 TARGET="${TARGET:-runtime}"
 NODE_MAJOR="${NODE_MAJOR:-}"
+TESTS="${TESTS:-all}"
+[ "$TESTS" = all ] || [ "$TESTS" = smoke ] || { echo "TESTS must be all or smoke" >&2; exit 2; }
 LABEL="nginx-nodejs.tests=$$"
 pass=0
 fail=0
@@ -92,6 +97,46 @@ wait_healthy() {
     done
     return 1
 }
+# Ready without the healthcheck: the health route answers 200 through Nginx.
+wait_ready() {
+    local i
+    for i in $(seq 1 90); do
+        [ "$(probe "$1" GET /ready 2>/dev/null | jq -r .status 2>/dev/null)" = 200 ] && return 0
+        [ "$(docker inspect -f '{{.State.Running}}' "$1")" = true ] || return 1
+        sleep 2
+    done
+    return 1
+}
+wait_loki() {
+    local i
+    for i in $(seq 1 60); do
+        docker exec "$1" sh -c 'grep -q 0123456789abcdef0123 /tmp/loki.jsonl 2>/dev/null' && return 0
+        sleep 1
+    done
+    return 1
+}
+# wait_log <container> <line-prefix>: a helper container has printed it.
+wait_log() {
+    local i
+    for i in $(seq 1 120); do
+        grep -q "^$2" <<<"$(docker logs "$1" 2>&1)" && return 0
+        sleep 0.5
+    done
+    return 1
+}
+websocket() {
+    docker exec "$1" node -e "
+const http = require('node:http');
+http.request({ host: '127.0.0.1', port: 8080, path: process.argv[1], headers: { Connection: 'Upgrade', Upgrade: 'websocket' }, timeout: 5000 })
+  .on('upgrade', (response, socket, head) => {
+    let body = head.toString();
+    socket.on('data', chunk => { body += chunk; });
+    socket.on('end', () => process.exit(response.statusCode === 101 && body.includes('upgraded') ? 0 : 1));
+  })
+  .on('response', () => process.exit(1))
+  .on('error', () => process.exit(1))
+  .end();" "$2"
+}
 # jq helper for filters: how many times the response carried header $k.
 HDR='def n($k): [range(0; .raw | length; 2) as $i | .raw[$i] | ascii_downcase | select(. == $k)] | length;'
 once='n("x-content-type-options") == 1 and n("x-frame-options") == 1 and n("referrer-policy") == 1 and n("x-request-id") == 1 and n("cache-control") == 1'
@@ -111,8 +156,8 @@ exit_code() {
 # The flags documented in README.md "Hardened deployment"; the fixture container below runs with
 # exactly these, so the gate proves the image works locked down.
 HARDENED_FLAGS=(--read-only --cap-drop ALL --security-opt no-new-privileges --pids-limit 256
-    --tmpfs "/run/nginx-nodejs:noexec,nosuid,nodev,uid=1000,gid=1000,mode=0700"
-    --tmpfs "/tmp:noexec,nosuid,nodev,uid=1000,gid=1000,mode=1777")
+    --tmpfs "/run/nginx-nodejs:noexec,nosuid,nodev,uid=1000,gid=1000,mode=0700,size=128m"
+    --tmpfs "/tmp:noexec,nosuid,nodev,uid=1000,gid=1000,mode=1777,size=64m")
 
 # ---------------------------------------------------------- binary hardening
 # Compiled here, not packaged, so the flags are asserted on the produced files. readelf is not in
@@ -187,23 +232,6 @@ elif grep -q 'AArch64' <<<"$machine"; then
     check "fluent-bit: PAC property note, no BTI" elf_pac "$elf_dir/fluent-bit"
 fi
 
-# ------------------------------------------------------------------ demo app
-demo="$(docker run -d --init --network none --label "$LABEL" --stop-timeout 45 "$IMAGE")"
-check "demo: healthcheck passes" wait_healthy "$demo"
-check "runs as UID/GID 1000" sh -c "[ \"\$(docker exec $demo id -u):\$(docker exec $demo id -g)\" = 1000:1000 ]"
-[ -z "$NODE_MAJOR" ] || check "node is major $NODE_MAJOR" node_major_is
-check "no setuid/setgid files" sh -c "[ -z \"\$(docker exec $demo find / -xdev -perm /6000 -type f)\" ]"
-busybox_net_applets="$(sed -n 's/^ARG BUSYBOX_NET_APPLETS="\(.*\)"$/\1/p' "$(dirname "$0")/Dockerfile")"
-[ -n "$busybox_net_applets" ] || { echo "BUSYBOX_NET_APPLETS not found in the Dockerfile" >&2; exit 2; }
-net_applets="$(docker exec "$demo" sh -c 'for applet in $1; do for dir in /bin /sbin /usr/bin /usr/sbin; do if [ -e "$dir/$applet" ] || [ -L "$dir/$applet" ]; then echo "$dir/$applet"; fi; done; done' sh "$busybox_net_applets")"
-check "busybox network applets are pruned${net_applets:+ (still present: $net_applets)}" test -z "$net_applets"
-check "wget and nc are not available" sh -c "! docker exec $demo sh -c 'command -v wget || command -v nc'"
-expect "demo: Node answers /" "$demo" '.status == 200 and (.body | startswith("nginx-nodejs is running")) and .headers["cache-control"] == "no-store" and (.headers["x-request-id"] | length > 0)' GET /
-expect "demo: static file from STATIC_ROOT" "$demo" '.status == 200 and .headers["cache-control"] == "public, max-age=0"' GET /demo.txt
-docker restart -t 45 "$demo" >/dev/null
-check "restart without a runtime tmpfs comes back healthy" wait_healthy "$demo"
-docker rm -f "$demo" >/dev/null
-
 # --------------------------------------------------------------- fixture app
 fixture="$(mktemp -d)"
 public="$fixture/.output/public"
@@ -223,15 +251,61 @@ ln -s /etc/passwd "$public/leak.txt"
 ln -s /etc/passwd "$public/assets/leak.js"
 ln -s LICENSE "$public/license-link"
 printf 'SECRET=1\n' > "$public/.env"
+mkdir -p "$public/.well-known" "$public/src" "$public/cache"
+printf 'Contact: mailto:security@example.com\n' > "$public/.well-known/security.txt"
+printf 'SECRET=1\n' > "$public/.well-known/.secret"
+printf 'static source\n' > "$public/src/main.ts"
+printf 'static cache\n' > "$public/cache/entry.txt"
+printf 'export default 1;\n' > "$public/module.mjs"
+printf 'PK\n' > "$public/app.apk"
 printf 'module.exports = 1;\n' > "$public/node_modules/pkg/index.js"
 cat > "$fixture/server.mjs" <<'JS'
 import { createServer } from 'node:http';
 import v8 from 'node:v8';
 
+// Next.js renames itself like this, which changes the process name the kernel reports.
+process.title = 'next-server (v15.0.0)';
+if (process.env.FIXTURE_IGNORE_SIGTERM) process.on('SIGTERM', () => {});
+if (process.env.FIXTURE_LOG_SIGTERM) process.on('SIGTERM', () => { console.error('fixture handled SIGTERM'); process.exit(0); });
+const chunk = Buffer.alloc(65536, 'x');
 const port = Number(process.env.PORT);
 let connections = 0;
 const server = createServer((request, response) => {
   switch (request.url) {
+    case '/env':
+      response.writeHead(200);
+      return response.end(JSON.stringify({ hostname: process.env.HOSTNAME ?? null }));
+    case '/api/cache/status':
+      response.writeHead(200);
+      return response.end('app route');
+    case '/big-header':
+      response.writeHead(200, { 'X-Big': 'a'.repeat(8000) });
+      return response.end('big');
+    case '/custom-id':
+      response.writeHead(418, { 'X-Request-ID': 'req_custom.not-hex' });
+      return response.end('teapot');
+    case '/stream':
+      response.writeHead(200, { 'Content-Type': 'text/event-stream', 'X-Accel-Buffering': 'no' });
+      response.write('data: first\n\n');
+      return setTimeout(() => response.end(), 8000);
+    case '/slow':
+      return setTimeout(() => { response.writeHead(200); response.end('slow done'); }, 4000);
+    case '/hang':
+      return;
+    case '/upload': {
+      let size = 0;
+      request.on('data', part => { size += part.length; });
+      return request.on('end', () => { response.writeHead(200); response.end(String(size)); });
+    }
+    case '/download': {
+      let left = 640;
+      response.writeHead(200, { 'Content-Type': 'application/octet-stream' });
+      const send = () => {
+        while (left > 0) { left -= 1; if (!response.write(chunk)) return response.once('drain', send); }
+        response.end();
+      };
+      return send();
+    }
     case '/heap':
       response.writeHead(200);
       return response.end(String(v8.getHeapStatistics().heap_size_limit));
@@ -258,6 +332,10 @@ const server = createServer((request, response) => {
       console.log(JSON.stringify({ event: 'unknown_event', secret: 'CANARY_UNKNOWN_EVENT' }));
       console.error('db password="CANARY_QUOTED" rest of line');
       console.error('Authorization: Bearer CANARY_BEARER');
+      console.error('Authorization: Token CANARY_AUTH_TOKEN');
+      console.error('Cookie: theme=dark; session=CANARY_COOKIE');
+      console.error('passwd=CANARY_PASSWD');
+      console.error('connect postgres://app:pa/CANARY_SLASH@db/x failed');
       response.writeHead(200);
       return response.end('ok');
     case '/exit':
@@ -271,6 +349,8 @@ const server = createServer((request, response) => {
 });
 server.on('connection', () => { connections += 1; });
 server.on('upgrade', (request, socket) => {
+  socket.on('error', () => {});
+  if (request.url === '/hold') return socket.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n');
   socket.end('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\nupgraded');
 });
 server.listen(port, process.env.HOST);
@@ -296,6 +376,70 @@ createServer((request, response) => {
 JS
 chmod -R a+rX "$fixture"
 
+# ------------------------------------------------------------ smoke subset
+if [ "$TESTS" = smoke ]; then
+    smoke="$(docker run -d --init --network none --label "$LABEL" --stop-timeout 45 "${HARDENED_FLAGS[@]}" \
+        --tmpfs /var/lib/nginx-nodejs:uid=1000,gid=1000,mode=0700 -v "$fixture:/fixture:ro" \
+        -e APP_DIR=/fixture -e STATIC_ROOT=/fixture/.output/public -e NODE_PORT=3007 -e NODE_HEALTH_PATH=/ready \
+        -e LOKI_ENABLED=1 -e LOKI_HOST=127.0.0.1 -e LOKI_PORT=3100 \
+        "$IMAGE" node /fixture/server.mjs)"
+    docker exec -d "$smoke" node /fixture/loki.cjs
+    check "smoke: the stack starts and answers" wait_ready "$smoke"
+    check "smoke: runs as UID/GID 1000" sh -c "[ \"\$(docker exec $smoke id -u):\$(docker exec $smoke id -g)\" = 1000:1000 ]"
+    [ -z "$NODE_MAJOR" ] || check "smoke: node is major $NODE_MAJOR" node_major_is
+    expect "smoke: proxied request" "$smoke" '.status == 200 and (.body | fromjson | .port == 3007)' GET /echo
+    expect "smoke: static file" "$smoke" '.status == 200 and .body == "license text\n"' GET /LICENSE
+    expect "smoke: runtime brotli" "$smoke" '.headers["content-encoding"] == "br" and (.decoded | contains("<svg"))' GET /images/logo.svg '{"Accept-Encoding":"br"}'
+    expect "smoke: precompressed .br sibling" "$smoke" '.headers["content-encoding"] == "br" and .decoded == "/* precompressed br sibling */\n"' GET /assets/app.0123abcd.js '{"Accept-Encoding":"br"}'
+    expect "smoke: .mjs type" "$smoke" '.headers["content-type"] == "application/javascript; charset=utf-8"' GET /module.mjs
+    expect "smoke: .apk type" "$smoke" '.headers["content-type"] == "application/vnd.android.package-archive"' GET /app.apk
+    probe "$smoke" GET /leak >/dev/null || not_ok "smoke: leak route answers"
+    check "smoke: Fluent Bit delivers to Loki" wait_loki "$smoke"
+    stored="$(docker exec "$smoke" sh -c 'cat /tmp/loki.jsonl /var/lib/nginx-nodejs/logs/*/current')"
+    check "smoke: no secret canary in persisted logs or Loki" sh -c '! grep -q CANARY' <<<"$stored"
+    docker stop -t 45 "$smoke" >/dev/null
+    check "smoke: stops with status 0" test "$(exit_code "$smoke")" = 0
+    finish
+    exit
+fi
+
+# ------------------------------------------------------------------- scrubber
+check "scrubber: ordinary words and host:port URLs are kept" \
+    docker run --rm --init --network none --label "$LABEL" --entrypoint /usr/bin/timeout "$IMAGE" 20 node --input-type=module -e "
+import { scrub } from '/etc/nginx-nodejs/scrub.mjs';
+const lines = ['keyboard layout loaded, session expired for the compass at http://cdn:8080/img@2x and http://host/@scope/pkg',
+  'at Session.run (/app/session.js:12:3)', 'session: 5 active'];
+process.exit(lines.every(line => scrub(line) === line) ? 0 : 1);"
+check "scrubber: header values, extra secret names and URL passwords are removed" \
+    docker run --rm --init --network none --label "$LABEL" --entrypoint /usr/bin/timeout "$IMAGE" 20 node --input-type=module -e "
+import { scrub } from '/etc/nginx-nodejs/scrub.mjs';
+const lines = ['Authorization: Token CANARY', 'Proxy-Authorization: Digest a=1, response=CANARY', 'Cookie: theme=dark; sid=CANARY', 'Set-Cookie: a=1, b=CANARY; Path=/',
+  '{\"authorization\":\"Token CANARY\"}', 'passwd=CANARY', 'pwd: CANARY', 'session=CANARY', 'session: \\'CANARY\\'', '{\"session\":\"CANARY\"}', 'sessionId: CANARY', 'PHP_SESSION_ID=CANARY', 'db_credential=CANARY', 'x://u:pa/CANARY@db/x', 'x://u:p@CANARY@cache:6379', 'x://u:p?CANARY@db', 'x://me@example.com:CANARY@db'];
+process.exit(lines.some(line => scrub(line).includes('CANARY')) ? 1 : 0);"
+check "scrubber: hostile lines are handled quickly" \
+    docker run --rm --init --network none --label "$LABEL" --entrypoint /usr/bin/timeout "$IMAGE" 20 node --input-type=module -e "
+import { scrub } from '/etc/nginx-nodejs/scrub.mjs';
+const start = performance.now();
+for (const unit of ['a.', 'key.', 'session-', '//a:', '//', 'cookie', 'a@']) scrub(unit.repeat(2048));
+process.exit(performance.now() - start < 1000 ? 0 : 1);"
+
+# ------------------------------------------------------------------ demo app
+demo="$(docker run -d --init --network none --label "$LABEL" --stop-timeout 45 "$IMAGE")"
+check "demo: healthcheck passes" wait_healthy "$demo"
+check "runs as UID/GID 1000" sh -c "[ \"\$(docker exec $demo id -u):\$(docker exec $demo id -g)\" = 1000:1000 ]"
+[ -z "$NODE_MAJOR" ] || check "node is major $NODE_MAJOR" node_major_is
+check "no setuid/setgid files" sh -c "[ -z \"\$(docker exec $demo find / -xdev -perm /6000 -type f)\" ]"
+busybox_net_applets="$(sed -n 's/^ARG BUSYBOX_NET_APPLETS="\(.*\)"$/\1/p' "$(dirname "$0")/Dockerfile")"
+[ -n "$busybox_net_applets" ] || { echo "BUSYBOX_NET_APPLETS not found in the Dockerfile" >&2; exit 2; }
+net_applets="$(docker exec "$demo" sh -c 'for applet in $1; do for dir in /bin /sbin /usr/bin /usr/sbin; do if [ -e "$dir/$applet" ] || [ -L "$dir/$applet" ]; then echo "$dir/$applet"; fi; done; done' sh "$busybox_net_applets")"
+check "busybox network applets are pruned${net_applets:+ (still present: $net_applets)}" test -z "$net_applets"
+check "wget and nc are not available" sh -c "! docker exec $demo sh -c 'command -v wget || command -v nc'"
+expect "demo: Node answers /" "$demo" '.status == 200 and (.body | startswith("nginx-nodejs is running")) and .headers["cache-control"] == "no-store" and (.headers["x-request-id"] | length > 0)' GET /
+expect "demo: static file from STATIC_ROOT" "$demo" '.status == 200 and .headers["cache-control"] == "public, max-age=0"' GET /demo.txt
+docker restart -t 45 "$demo" >/dev/null
+check "restart without a runtime tmpfs comes back healthy" wait_healthy "$demo"
+docker rm -f "$demo" >/dev/null
+
 docker volume create --label "$LABEL" "nginx-nodejs-tests-$$" >/dev/null
 app="$(docker run -d --init --network none --label "$LABEL" --stop-timeout 45 "${HARDENED_FLAGS[@]}" \
     -v "nginx-nodejs-tests-$$:/var/lib/nginx-nodejs" \
@@ -308,7 +452,26 @@ app="$(docker run -d --init --network none --label "$LABEL" --stop-timeout 45 "$
     -e 'LOKI_BEARER_TOKEN=literal${HOME}token' -e LOKI_TENANT_ID=tenant-ci \
     "$IMAGE" node /fixture/server.mjs '$HOME' 'two words')"
 docker exec -d "$app" node /fixture/loki.cjs
-check "hardened run flags: healthcheck passes with collector enabled" wait_healthy "$app"
+check "hardened run flags: healthcheck passes with collector enabled and an app that renames itself" wait_healthy "$app"
+expect "Next.js HOSTNAME is loopback when the user set none" "$app" '.body | fromjson | .hostname == "127.0.0.1"' GET /env
+expect ".mjs is served as JavaScript" "$app" '.headers["content-type"] == "application/javascript; charset=utf-8"' GET /module.mjs
+expect ".apk has the Android package type" "$app" '.headers["content-type"] == "application/vnd.android.package-archive"' GET /app.apk
+expect "/.well-known/ static file is served" "$app" '.status == 200 and (.body | startswith("Contact:"))' GET /.well-known/security.txt
+expect "/.well-known/ without a file reaches Node" "$app" '.status == 404 and .body == "not found"' GET /.well-known/acme-challenge/token
+for path in /.well-known/.secret /.well-known /docs/.well-known/security.txt /assets/src/x.js /node_modules/pkg/index.js \
+    /nl%0a/.env /.well-known/%0a/.env /assets/%0a/src/x.js; do
+    expect "blocked by Nginx: $path" "$app" '.status == 404 and .body != "not found"' GET "$path"
+done
+expect "application route with a cache segment reaches Node" "$app" '.status == 200 and .body == "app route"' GET /api/cache/status
+expect "static file under src/ is not served (Node answers)" "$app" '.status == 404 and .body == "not found"' GET /src/main.ts
+expect "static file under cache/ is not served (Node answers)" "$app" '.status == 404 and .body == "not found"' GET /cache/entry.txt
+expect "8 KB response header passes" "$app" '.status == 200 and (.headers["x-big"] | length) == 8000' GET /big-header
+expect "non-hex application request ID is returned" "$app" '.status == 418 and .headers["x-request-id"] == "req_custom.not-hex"' GET /custom-id
+expect "default body limit rejects more than 51 MiB" "$app" '.status == 413' POST /upload '{"Content-Length":"53477377"}'
+check "X-Accel-Buffering: no streams the first event at once" docker exec "$app" node -e "
+require('node:http').get({ host: '127.0.0.1', port: 8080, path: '/stream', timeout: 4000 }, response => {
+  response.once('data', part => process.exit(String(part).includes('first') ? 0 : 1));
+}).on('timeout', () => process.exit(1)).on('error', () => process.exit(1));"
 
 expect "custom argv is passed literally, cwd is APP_DIR, port is NODE_PORT" "$app" \
     '.status == 200 and (.body | fromjson | .argv == ["$HOME", "two words"] and .cwd == "/fixture" and .port == 3007)' GET /echo
@@ -348,17 +511,7 @@ if [ "$(id -u)" != 0 ]; then
     expect "symlink out of STATIC_ROOT under /assets/ is 404" "$app" '.status == 404 and (.body | contains("root:") | not)' GET /assets/leak.js
 fi
 expect "symlink to a file of the same owner inside the root is served" "$app" '.status == 200 and .body == "license text\n"' GET /license-link
-check "WebSocket upgrade passes through" docker exec "$app" node -e "
-const http = require('node:http');
-http.request({ host: '127.0.0.1', port: 8080, path: '/ws', headers: { Connection: 'Upgrade', Upgrade: 'websocket' }, timeout: 5000 })
-  .on('upgrade', (response, socket, head) => {
-    let body = head.toString();
-    socket.on('data', chunk => { body += chunk; });
-    socket.on('end', () => process.exit(response.statusCode === 101 && body.includes('upgraded') ? 0 : 1));
-  })
-  .on('response', () => process.exit(1))
-  .on('error', () => process.exit(1))
-  .end();"
+check "WebSocket upgrade passes through" websocket "$app" /ws
 before="$(probe "$app" GET /connections | jq -r .body)"
 for i in $(seq 1 30); do probe "$app" GET /ready >/dev/null; done
 after="$(probe "$app" GET /connections | jq -r .body)"
@@ -381,6 +534,8 @@ check "Loki: literal bearer token, tenant header" jq -se 'any(.[]; .headers.auth
 check "Loki: service/environment labels and mounted filters applied" jq -se '[.[] | .body | fromjson | .streams[]] | any(.stream.service == "fixture-app" and .stream.environment == "ci" and any(.values[]; .[1] | fromjson | .application == "fixture" and has("duration_ms")))' <<<"$loki"
 stored="$(docker exec "$app" sh -c 'cat /var/lib/nginx-nodejs/logs/*/current')"
 check "persisted logs contain the request" grep -q 0123456789abcdef0123 <<<"$stored"
+check "access event of a request with a non-hex ID is kept, without the ID" \
+    jq -Rse '[split("\n")[] | fromjson? | select(.event == "nginx_request" and .status == 418)] | length == 1 and (.[0] | has("requestId") | not)' <<<"$stored"
 check "no secret canary in persisted logs or Loki" sh -c '! grep -q CANARY' <<<"$stored$loki"
 
 probe "$app" GET /exit >/dev/null || true
@@ -388,12 +543,13 @@ check "Node exit stops the container with status 1" test "$(exit_code "$app")" =
 
 # ------------------------------------------------------- resource limits
 # Container limits: 2 CPUs give 2 workers, 512 MB give a heap near 75% of what is left after the allowance.
-limited="$(docker run -d --init --network none --label "$LABEL" --stop-timeout 45 --cpus 2 --memory 512m --read-only \
+limited="$(docker run -d --init --network none --label "$LABEL" --stop-timeout 45 --cpus 2 --memory 512m --read-only --hostname app-host \
     --tmpfs /run/nginx-nodejs:uid=1000,gid=1000,mode=0700 --tmpfs /tmp:uid=1000,gid=1000,mode=1777 \
     --tmpfs /var/lib/nginx-nodejs:uid=1000,gid=1000,mode=0700 -v "$fixture:/fixture:ro" \
     -e APP_DIR=/fixture -e STATIC_ROOT=/fixture/.output/public -e NODE_PORT=3007 -e NODE_HEALTH_PATH=/ready \
     "$IMAGE" node /fixture/server.mjs)"
 check "limited: healthcheck passes" wait_healthy "$limited"
+expect "limited: a --hostname value is not passed to the app as HOSTNAME" "$limited" '.body | fromjson | .hostname == "127.0.0.1"' GET /env
 workers() { docker exec "$1" ps -o args | grep -c 'nginx: worker'; }
 check "limited: --cpus 2 gives 2 Nginx workers" test "$(workers "$limited")" = 2
 expect "limited: --memory 512m caps the app heap" "$limited" '(.body | tonumber) > 250000000 and (.body | tonumber) < 330000000' GET /heap
@@ -402,9 +558,11 @@ override="$(docker run -d --init --network none --label "$LABEL" --stop-timeout 
     --tmpfs /run/nginx-nodejs:uid=1000,gid=1000,mode=0700 --tmpfs /tmp:uid=1000,gid=1000,mode=1777 \
     --tmpfs /var/lib/nginx-nodejs:uid=1000,gid=1000,mode=0700 -v "$fixture:/fixture:ro" \
     -e APP_DIR=/fixture -e STATIC_ROOT=/fixture/.output/public -e NODE_PORT=3007 -e NODE_HEALTH_PATH=/ready \
-    -e NGINX_WORKER_PROCESSES=3 -e NODE_MAX_OLD_SPACE_SIZE=96 \
+    -e NGINX_WORKER_PROCESSES=3 -e NODE_MAX_OLD_SPACE_SIZE=96 -e HOSTNAME=0.0.0.0 -e NGINX_CLIENT_MAX_BODY_SIZE=1m \
     "$IMAGE" node /fixture/server.mjs)"
 check "override: healthcheck passes" wait_healthy "$override"
+expect "override: an explicit HOSTNAME is kept" "$override" '.body | fromjson | .hostname == "0.0.0.0"' GET /env
+expect "override: NGINX_CLIENT_MAX_BODY_SIZE=1m rejects a larger body" "$override" '.status == 413' POST /upload '{"Content-Length":"2097152"}'
 check "override: NGINX_WORKER_PROCESSES=3 gives 3 workers" test "$(workers "$override")" = 3
 expect "override: NODE_MAX_OLD_SPACE_SIZE=96 caps the app heap" "$override" '(.body | tonumber) > 90000000 and (.body | tonumber) < 160000000' GET /heap
 docker rm -f "$override" >/dev/null
@@ -448,13 +606,192 @@ expect "NODE_OPTIONS: the app gets the user's value and no internal variable" "$
 expect "container health route: loopback peer still answers" "$options_app" '.status == 200' GET /__container_health
 expect "container health route: trusted ingress peer forging X-Forwarded-For 127.0.0.1 gets 404" "$options_app" \
     '.status == 404' GET /__container_health '{"X-Forwarded-For":"127.0.0.1"}' 127.0.0.2
+forged='"X-Forwarded-Host":"evil.example","X-Forwarded-Port":"1","X-Real-IP":"198.51.100.7","Forwarded":"for=198.51.100.7;host=evil.example"'
+expect "untrusted peer: forwarded host, port, real IP and Forwarded are replaced or removed" "$options_app" \
+    '.body | fromjson | .headers | ."x-forwarded-host" == "127.0.0.1:8080" and ."x-forwarded-port" == null and ."x-real-ip" == "127.0.0.1" and .forwarded == null' \
+    GET /echo "{$forged}"
+expect "trusted ingress: its forwarded host and port are kept, the client address is its X-Forwarded-For" "$options_app" \
+    '.body | fromjson | .headers | ."x-forwarded-host" == "public.example" and ."x-forwarded-port" == "443" and ."x-real-ip" == "203.0.113.9" and ."x-forwarded-for" == "203.0.113.9" and .forwarded == null' \
+    GET /echo '{"X-Forwarded-For":"203.0.113.9","X-Forwarded-Host":"public.example","X-Forwarded-Port":"443","Forwarded":"for=1.2.3.4"}' 127.0.0.2
+expect "trusted ingress without X-Forwarded-Host: Host is used" "$options_app" \
+    '.body | fromjson | .headers."x-forwarded-host" == "public.example"' GET /echo '{"Host":"public.example"}' 127.0.0.2
 docker rm -f "$options_app" >/dev/null
+
+# --------------------------------------------------------------- dev mode
+dev="$(docker run -d --init --network none --label "$LABEL" --stop-timeout 45 "${HARDENED_FLAGS[@]}" \
+    --tmpfs /var/lib/nginx-nodejs:uid=1000,gid=1000,mode=0700 -v "$fixture:/fixture:ro" \
+    -e APP_DIR=/fixture -e STATIC_ROOT=/fixture/.output/public -e NODE_PORT=3007 -e NODE_HEALTH_PATH=/ready \
+    -e RUNTIME_MODE=dev "$IMAGE" node /fixture/server.mjs)"
+check "dev: healthcheck passes" wait_healthy "$dev"
+for path in /src/main.ts /node_modules/.vite/deps/vue.js.map /.env /dist/x.br /LICENSE; do
+    expect "dev: $path reaches the app" "$dev" '.status == 404 and .body == "not found"' GET "$path"
+done
+check "dev: WebSocket upgrade (HMR) passes through" websocket "$dev" '/?token=hmr'
+docker rm -f "$dev" >/dev/null
+
+# ------------------------------------------- slow clients under a memory limit
+# Ten downloads nobody reads and ten 50 MB uploads that stall, with no swap to fall back on.
+bounded="$(docker run -d --init --network none --label "$LABEL" --stop-timeout 45 --memory 512m --memory-swap 512m "${HARDENED_FLAGS[@]}" \
+    --tmpfs /var/lib/nginx-nodejs:uid=1000,gid=1000,mode=0700 -v "$fixture:/fixture:ro" \
+    -e APP_DIR=/fixture -e STATIC_ROOT=/fixture/.output/public -e NODE_PORT=3007 -e NODE_HEALTH_PATH=/ready \
+    "$IMAGE" node /fixture/server.mjs)"
+check "bounded: healthcheck passes" wait_healthy "$bounded"
+# Used space of the runtime tmpfs in MB, unlinked temporary files included.
+run_used() { docker exec "$bounded" df -Pk /run/nginx-nodejs | awk 'NR == 2 { print int($3 / 1024) }'; }
+client() {
+    docker run -d --init --network "container:$bounded" --label "$LABEL" --entrypoint node "$IMAGE" -e "$1"
+}
+downloads="$(client "
+const http = require('node:http');
+const responses = [];
+let open = 10;
+let complete = 0;
+for (let i = 0; i < 10; i++) {
+  http.get({ host: '127.0.0.1', port: 8080, path: '/download', agent: false }, response => {
+    let size = 0;
+    response.on('data', part => { size += part.length; });
+    response.on('error', () => {});
+    response.on('close', () => { if (size === 41943040) complete += 1; if (--open === 0) console.log('complete ' + complete); });
+    response.pause();
+    if (responses.push(response) === 10) setTimeout(() => console.log('waiting'), 5000);
+  });
+}
+process.on('SIGUSR2', () => { for (const response of responses) response.resume(); });
+setInterval(() => {}, 1000);")"
+check "bounded: unread downloads are under way" wait_log "$downloads" waiting
+used="$(run_used)"
+check "bounded: unread downloads are not spooled to the tmpfs (${used} MB used)" test "$used" -le 4
+docker kill --signal USR2 "$downloads" >/dev/null
+check "bounded: ten 40 MB downloads left unread for a while still arrive complete" wait_log "$downloads" 'complete 10'
+docker rm -f "$downloads" >/dev/null
+# One after another: the first two are held whole, the rest meet a full tmpfs.
+uploads="$(client "
+const net = require('node:net');
+const part = Buffer.alloc(1048576, 'u');
+const open = index => {
+  if (index === 10) return console.log('stalled');
+  let sent = 0;
+  let done = false;
+  const next = () => { if (!done) { done = true; setTimeout(open, 500, index + 1); } };
+  const socket = net.connect(8080, '127.0.0.1', () => {
+    socket.write('POST /upload HTTP/1.1\r\nHost: x\r\nContent-Length: 52428800\r\n\r\n');
+    const send = () => {
+      while (sent < 49) { sent += 1; if (!socket.write(part)) return socket.once('drain', send); }
+      socket.write('', next);
+    };
+    send();
+  });
+  socket.on('data', next);
+  socket.on('error', next);
+  socket.on('close', next);
+};
+open(0);
+setInterval(() => {}, 1000);")"
+check "bounded: ten stalled 50 MB uploads are in place" wait_log "$uploads" stalled
+sleep 3
+used="$(run_used)"
+check "bounded: stalled uploads are held on the tmpfs, within its size (${used} MB used)" \
+    sh -c "[ $used -ge 90 ] && [ $used -le 128 ]"
+check "bounded: no process was OOM-killed" docker exec "$bounded" grep -qx 'oom_kill 0' /sys/fs/cgroup/memory.events
+check "bounded: still healthy with the tmpfs full" wait_healthy "$bounded"
+docker rm -f "$uploads" >/dev/null
+sleep 2
+check "bounded: an upload succeeds once the stalled ones are gone" docker exec "$bounded" node -e "
+fetch('http://127.0.0.1:8080/upload', { method: 'POST', body: Buffer.alloc(10485760) })
+  .then(response => response.text()).then(size => process.exit(size === '10485760' ? 0 : 1), () => process.exit(1));"
+docker rm -f "$bounded" >/dev/null
+
+# --------------------------------------------------------------- shutdown
+stopping_app() {
+    docker run -d --init --network none --label "$LABEL" --stop-timeout 45 "${HARDENED_FLAGS[@]}" \
+        --tmpfs /var/lib/nginx-nodejs:uid=1000,gid=1000,mode=0700 -v "$fixture:/fixture:ro" \
+        -e APP_DIR=/fixture -e STATIC_ROOT=/fixture/.output/public -e NODE_PORT=3007 -e NODE_HEALTH_PATH=/ready \
+        "$@" "$IMAGE" node /fixture/server.mjs
+}
+# A request in flight (the fixture does not handle SIGTERM), then a new connection while draining.
+in_flight() {
+    docker run -d --init --network "container:$1" --label "$LABEL" --entrypoint node "$IMAGE" -e "
+const http = require('node:http');
+const get = path => new Promise(resolve => {
+  http.get({ host: '127.0.0.1', port: 8080, path, agent: false }, response => {
+    let body = '';
+    response.on('data', part => { body += part; });
+    response.on('end', () => resolve(response.statusCode + ' ' + body));
+  }).on('error', error => resolve(error.code));
+});
+const first = get('$2');
+setTimeout(() => console.log('sent'), 500);
+setTimeout(async () => console.log('new ' + await get('/ready')), 2500);
+first.then(result => console.log('first ' + result));"
+}
+draining="$(stopping_app)"
+check "shutdown: healthcheck passes" wait_healthy "$draining"
+inflight="$(in_flight "$draining" /slow)"
+wait_log "$inflight" sent || not_ok "shutdown: request sent"
+docker stop -t 45 "$draining" >/dev/null
+docker wait "$inflight" >/dev/null
+result="$(docker logs "$inflight" 2>&1)"
+check "shutdown: the request in flight completes" grep -qx 'first 200 slow done' <<<"$result"
+check "shutdown: new connections are refused while draining" grep -qx 'new ECONNREFUSED' <<<"$result"
+check "shutdown: stops with status 0" test "$(exit_code "$draining")" = 0
+docker rm -f "$inflight" "$draining" >/dev/null
+
+stubborn="$(stopping_app -e FIXTURE_IGNORE_SIGTERM=1)"
+check "shutdown, stubborn app: healthcheck passes" wait_healthy "$stubborn"
+inflight="$(in_flight "$stubborn" /hang)"
+wait_log "$inflight" sent || not_ok "shutdown, stubborn app: request sent"
+started="$(date +%s)"
+docker stop -t 45 "$stubborn" >/dev/null
+took=$(($(date +%s) - started))
+check "shutdown: a hung request and an app ignoring SIGTERM still stop in time (${took} s)" test "$took" -lt 40
+check "shutdown, stubborn app: stops with status 0" test "$(exit_code "$stubborn")" = 0
+docker rm -f "$inflight" "$stubborn" >/dev/null
+
+# Docker's default stop timeout (10 s) with a WebSocket open, for an app that handles SIGTERM.
+held="$(stopping_app -e FIXTURE_LOG_SIGTERM=1)"
+check "shutdown, open WebSocket: healthcheck passes" wait_healthy "$held"
+holder="$(docker run -d --init --network "container:$held" --label "$LABEL" --entrypoint node "$IMAGE" -e "
+require('node:http').request({ host: '127.0.0.1', port: 8080, path: '/hold', headers: { Connection: 'Upgrade', Upgrade: 'websocket' } })
+  .on('upgrade', (response, socket) => { socket.on('error', () => {}); console.log('open'); })
+  .end();
+setInterval(() => {}, 1000);")"
+wait_log "$holder" open || not_ok "shutdown: WebSocket opened"
+docker stop -t 10 "$held" >/dev/null
+check "shutdown: with a WebSocket open, stops within 10 s with status 0" test "$(exit_code "$held")" = 0
+check "shutdown: the app's SIGTERM handler ran" grep -q 'fixture handled SIGTERM' <<<"$(docker logs "$held" 2>&1)"
+docker rm -f "$holder" "$held" >/dev/null
+
+# ------------------------------------------------------- killed Nginx master
+crashed="$(stopping_app)"
+check "killed master: healthcheck passes before" wait_healthy "$crashed"
+docker exec "$crashed" sh -c 'kill -9 "$(ps -o pid,args | awk "/nginx: master/ && !/awk/ { print \$1 }")"'
+check "a killed Nginx master stops the container with status 1, orphaned workers included" \
+    test "$(exit_code "$crashed")" = 1
+docker rm -f "$crashed" >/dev/null
+
+# --------------------------------------------------------- derived nginx.conf
+# The nginx.conf of the earlier image, as a derived image may still ship it, with its body limit edited.
+sed 's/client_max_body_size 51m;/client_max_body_size 1m;/' "$(dirname "$0")/tests/nginx.published.conf" > "$fixture/nginx.earlier.conf"
+printf 'no_such_directive;\n' > "$fixture/nginx.broken.conf"
+chmod a+r "$fixture/nginx.earlier.conf" "$fixture/nginx.broken.conf"
+earlier="$(stopping_app -v "$fixture/nginx.earlier.conf:/etc/nginx-nodejs/nginx.conf:ro")"
+check "derived nginx.conf: healthcheck passes" wait_healthy "$earlier"
+expect "derived nginx.conf: proxies with the current proxy.conf" "$earlier" \
+    '.body | fromjson | .headers."x-forwarded-host" == "127.0.0.1:8080"' GET /echo
+expect "derived nginx.conf: its own client_max_body_size applies" "$earlier" '.status == 413' POST /upload '{"Content-Length":"2097152"}'
+docker rm -f "$earlier" >/dev/null
+code=0
+output="$(timeout 60 docker run --rm --init --network none --label "$LABEL" \
+    -v "$fixture/nginx.broken.conf:/etc/nginx-nodejs/nginx.conf:ro" "$IMAGE" 2>&1)" || code=$?
+check "a broken nginx.conf exits 78" test "$code" = 78
+check "a broken nginx.conf prints Nginx's own error" grep -q 'unknown directive "no_such_directive"' <<<"$output"
 
 # ------------------------------------------------------- config validation
 for args in "-e NODE_PORT=8080 $IMAGE" "-e RUNTIME_MODE=staging $IMAGE" "$IMAGE sh -c true" \
     "-e NGINX_WORKER_PROCESSES=0 $IMAGE" "-e NGINX_WORKER_PROCESSES=65 $IMAGE" "-e NGINX_WORKER_PROCESSES=many $IMAGE" \
     "-e NGINX_WORKER_CONNECTIONS=10 $IMAGE" "-e NGINX_WORKER_CONNECTIONS=lots $IMAGE" \
-    "-e NODE_MAX_OLD_SPACE_SIZE=huge $IMAGE" "-e NODE_MAX_OLD_SPACE_SIZE=4 $IMAGE"; do
+    "-e NODE_MAX_OLD_SPACE_SIZE=huge $IMAGE" "-e NODE_MAX_OLD_SPACE_SIZE=4 $IMAGE" \
+    "-e NGINX_CLIENT_MAX_BODY_SIZE=0 $IMAGE" "-e NGINX_CLIENT_MAX_BODY_SIZE=big $IMAGE"; do
     code=0
     # shellcheck disable=SC2086
     timeout 60 docker run --rm --init --network none --label "$LABEL" $args >/dev/null 2>&1 || code=$?

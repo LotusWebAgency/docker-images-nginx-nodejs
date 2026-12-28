@@ -1,5 +1,6 @@
 import { spawn, spawnSync } from 'node:child_process';
-import { readFileSync, writeFileSync, chmodSync } from 'node:fs';
+import { readFileSync, writeFileSync, chmodSync, renameSync } from 'node:fs';
+import { hostname } from 'node:os';
 import { createLimiter, nginxError, scrub } from './scrub.mjs';
 import { collectorPaths } from './collector-paths.mjs';
 
@@ -28,8 +29,10 @@ if (service === 'collector') {
   try {
     const config = JSON.parse(readFileSync('/run/nginx-nodejs/fluent-bit.yaml', 'utf8'));
     config.pipeline.inputs[0].path = collectorPaths().join(',');
-    writeFileSync('/run/nginx-nodejs/fluent-bit.yaml', JSON.stringify(config, null, 2), { mode: 0o600 });
-    chmodSync('/run/nginx-nodejs/fluent-bit.yaml', 0o600);
+    // Written aside first: a full tmpfs must not leave a truncated configuration behind.
+    writeFileSync('/run/nginx-nodejs/fluent-bit.new.yaml', JSON.stringify(config, null, 2), { mode: 0o600 });
+    chmodSync('/run/nginx-nodejs/fluent-bit.new.yaml', 0o600);
+    renameSync('/run/nginx-nodejs/fluent-bit.new.yaml', '/run/nginx-nodejs/fluent-bit.yaml');
   } catch { process.exit(78); }
 }
 const allowedEvents = new Set(['http_request', 'runtime_error', 'browser_error', 'sentry_delivery', 'nginx_request']);
@@ -108,6 +111,9 @@ delete environment.NODE_APP_OPTIONS;
 if (service === 'node') {
   const options = [appNodeOptions, appHeapOptions()].filter(Boolean).join(' ');
   if (options) environment.NODE_OPTIONS = options;
+  // Next.js standalone listens on HOSTNAME, which the container runtime sets to the container's own
+  // host name. Only a value that differs from it was set by the user.
+  if (!environment.HOSTNAME || environment.HOSTNAME === hostname()) environment.HOSTNAME = '127.0.0.1';
 }
 const [command, args] = commands[service];
 const child = spawn(command, args, { cwd: service === 'node' ? app : '/', env: environment, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -133,8 +139,19 @@ child.on('error', () => {
   emit({ service: logService, event: 'process_start_failed', process: service });
   process.exitCode = 1;
 });
-child.on('close', (code, signal) => {
+let leftover;
+function finished(code, signal) {
+  clearTimeout(leftover);
   limiter.flush();
   emit({ timestamp: new Date().toISOString(), service: logService, event: 'process_exit', process: service, code, signal });
   process.exitCode = code === 0 ? 0 : 1;
+}
+child.on('close', finished);
+// Processes left behind by a dead child (the workers of a killed Nginx master) hold its pipes open, so
+// 'close' would never come. Exiting lets the s6 finish script kill the whole process group.
+child.on('exit', (code, signal) => {
+  leftover = setTimeout(() => {
+    finished(code, signal);
+    process.exit();
+  }, 1000).unref();
 });

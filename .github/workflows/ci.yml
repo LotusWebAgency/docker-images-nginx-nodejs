@@ -103,8 +103,7 @@ jobs:
       build-args: NODE_MAJOR=${{ matrix.node }}
       cache-scope: ${{ matrix.target }}-${{ matrix.node }}
       push: ${{ github.event_name != 'pull_request' }}
-      # The shared workflow builds and tests amd64 only (load: true), then publishes both
-      # platforms; arm64 is built under QEMU and verified by hand before a release.
+      # The full tests run on amd64; arm64-smoke below repeats a subset on an arm64 build.
       platforms: linux/amd64,linux/arm64
       timeout-minutes: 150 # QEMU arm64 Fluent Bit compile on the publish leg
       # Every Wolfi package floats, so also fail on anything in CISA's KEV catalog (fixable or
@@ -116,6 +115,8 @@ jobs:
       # supervision and config validation. Builder: node + npm, UID 1000.
       # $IMAGE is set by the reusable workflow.
       test-command: NODE_MAJOR=${{ matrix.node }} TARGET=${{ matrix.target }} ./tests.sh
+      # Functional only, under QEMU: it proves neither BTI/PAC enforcement nor native timing.
+      arm64-smoke: TESTS=smoke NODE_MAJOR=${{ matrix.node }} TARGET=${{ matrix.target }} ./tests.sh
       # Node is an unpinned Wolfi package (one per major), so the version tags are read back
       # out of the image that just passed the tests: 26.12.1 and 26.12 (plus
       # the -builder suffix for the builder).

@@ -33,6 +33,8 @@ const workersSetting = process.env.NGINX_WORKER_PROCESSES || '';
 if (workersSetting && workersSetting !== 'auto' && !(/^[1-9]\d?$/.test(workersSetting) && Number(workersSetting) <= 64)) fail('NGINX_WORKER_PROCESSES must be an integer from 1 to 64 or auto');
 const connectionsSetting = process.env.NGINX_WORKER_CONNECTIONS || '4096';
 if (!/^\d{2,5}$/.test(connectionsSetting) || Number(connectionsSetting) < 64 || Number(connectionsSetting) > 65535) fail('NGINX_WORKER_CONNECTIONS must be an integer from 64 to 65535');
+const bodySetting = process.env.NGINX_CLIENT_MAX_BODY_SIZE || '';
+if (bodySetting && !/^[1-9]\d{0,9}[kKmMgG]?$/.test(bodySetting)) fail('NGINX_CLIENT_MAX_BODY_SIZE must be a positive size in bytes, k, m or g');
 const heapSetting = process.env.NODE_MAX_OLD_SPACE_SIZE || '';
 if (heapSetting && heapSetting !== 'off' && !(/^\d{1,6}$/.test(heapSetting) && Number(heapSetting) >= 16)) fail('NODE_MAX_OLD_SPACE_SIZE must be an integer of at least 16 (MB) or off');
 const healthPath = process.env.NODE_HEALTH_PATH || '/healthz';
@@ -121,7 +123,19 @@ function fileLimit(connections) {
     return /^\d+$/.test(hard) ? Math.min(wanted, Number(hard)) : wanted;
   } catch { return wanted; }
 }
-writeFileSync('/run/nginx-nodejs/nginx.conf', readFileSync('/etc/nginx-nodejs/nginx.conf', 'utf8').replaceAll('__STATIC_ROOT__', staticRoot).replaceAll('__LOG_SERVICE__', logService).replaceAll('__NODE_PORT__', String(Number(nodePort))).replaceAll('__WORKER_PROCESSES__', workerProcesses()).replaceAll('__WORKER_CONNECTIONS__', String(Number(connectionsSetting))).replaceAll('__WORKER_RLIMIT_NOFILE__', String(fileLimit(Number(connectionsSetting)))));
+// Forwarded host and port are taken from the request only when the TCP peer is a trusted ingress.
+// The variables that proxy.conf needs are added here, so that it also works with a derived nginx.conf.
+const forwardedMaps = `
+    geo $realip_remote_addr $trusted_ingress {
+        default 0;
+${ingress.map(ip => `        ${ip} 1;\n`).join('')}    }
+    map "$trusted_ingress:$http_x_forwarded_host" $forwarded_host { default $http_host; "~^1:." $http_x_forwarded_host; }
+    map $trusted_ingress $forwarded_port { default ''; 1 $http_x_forwarded_port; }`;
+let nginxTemplate = readFileSync('/etc/nginx-nodejs/nginx.conf', 'utf8').replace(/^[ \t]*http\s*\{/m, block => block + forwardedMaps);
+if (bodySetting) nginxTemplate = nginxTemplate.replace(/(client_max_body_size\s+)[^;]+;/, (match, directive) => `${directive}${bodySetting};`);
+// Precompressed siblings are not addressable, except in dev mode, which serves no static files.
+if (mode === 'dev') nginxTemplate = nginxTemplate.replace('if ($uri ~* "\\\\.(?:br|gz)(?:/|$)") { return 404; }', '');
+writeFileSync('/run/nginx-nodejs/nginx.conf', nginxTemplate.replaceAll('__STATIC_ROOT__', staticRoot).replaceAll('__LOG_SERVICE__', logService).replaceAll('__NODE_PORT__', String(Number(nodePort))).replaceAll('__WORKER_PROCESSES__', workerProcesses()).replaceAll('__WORKER_CONNECTIONS__', String(Number(connectionsSetting))).replaceAll('__WORKER_RLIMIT_NOFILE__', String(fileLimit(Number(connectionsSetting)))));
 writeFileSync('/run/nginx-nodejs/ingress.conf', `${ingress.map(ip => `set_real_ip_from ${ip};`).join('\n')}\nreal_ip_header X-Forwarded-For;\nreal_ip_recursive off;\n`);
 writeFileSync('/run/nginx-nodejs/proxy.conf', readFileSync('/etc/nginx-nodejs/proxy.conf', 'utf8').replace('__PUBLIC_SCHEME__', publicScheme));
 writeFileSync('/run/nginx-nodejs/routes.conf', readFileSync(`/etc/nginx-nodejs/routes.${mode}.conf`));

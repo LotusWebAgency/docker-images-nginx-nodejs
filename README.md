@@ -70,9 +70,9 @@ production images should name a major (`24`) or, better, a `<major.minor>` tag o
 FROM lotuswebagency/nginx-nodejs:26.12@sha256:...
 ```
 
-Platforms: `linux/amd64` and `linux/arm64`, one multi-arch tag. The CI gate (`tests.sh` and the
-scanners) runs against the amd64 build only; arm64 is built from the same Dockerfile and
-checked with the same `tests.sh` under QEMU emulation, not on native arm64 hardware. Every published digest carries an SBOM, max-mode SLSA provenance and a
+Platforms: `linux/amd64` and `linux/arm64`, one multi-arch tag. The full CI gate (`tests.sh` and the
+scanners) runs against the amd64 build; the arm64 build gets the `TESTS=smoke` subset under QEMU
+emulation, not on native arm64 hardware. Every published digest carries an SBOM, max-mode SLSA provenance and a
 keyless Cosign signature. See [Security and provenance](#security-and-provenance).
 
 ## What is inside
@@ -116,7 +116,7 @@ precompressed assets) to the same base and runs as the same user.
 | Healthcheck | Baked: `node /etc/nginx-nodejs/healthcheck.mjs`, every 10 s (every 1 s during the 30 s start period), 5 s timeout, 3 retries; healthy a few seconds after start. |
 | Stop signal | `SIGTERM`. Allow 45 seconds. |
 | Exit codes | `78` for invalid configuration, printed as `Runtime configuration error: ...` on stderr. `1` when the Node or Nginx child exits. |
-| Logs | Application and Nginx output goes through a sanitizing wrapper into `/var/lib/nginx-nodejs/logs/{node,nginx,nginx-error}/current`, not to `docker logs`. |
+| Logs | Application and Nginx output goes through a sanitizing wrapper into `/var/lib/nginx-nodejs/logs/{node,nginx,nginx-error}/current`; the same sanitized lines also reach `docker logs`. |
 | Writable paths | `/run/nginx-nodejs`, `/tmp`, `/var/lib/nginx-nodejs`, and whatever your application writes. |
 | Pinning | Tags move with Node releases and weekly rebuilds. Pin `@sha256:...` for reproducible deploys. |
 
@@ -127,8 +127,8 @@ The image ships a demo app so you can see it work:
 ```sh
 docker run -d --init --name nginx-nodejs-demo --read-only \
   --stop-timeout 45 \
-  --tmpfs /run/nginx-nodejs:uid=1000,gid=1000,mode=0700 \
-  --tmpfs /tmp:uid=1000,gid=1000,mode=1777 \
+  --tmpfs /run/nginx-nodejs:uid=1000,gid=1000,mode=0700,size=128m \
+  --tmpfs /tmp:uid=1000,gid=1000,mode=1777,size=64m \
   -v nginx-nodejs-logs:/var/lib/nginx-nodejs \
   -p 127.0.0.1:8080:8080 lotuswebagency/nginx-nodejs
 ```
@@ -153,8 +153,8 @@ services:
       PUBLIC_SCHEME: https
       INGRESS_TRUSTED_IPS: 172.18.0.0/16
     tmpfs:
-      - /run/nginx-nodejs:uid=1000,gid=1000,mode=0700
-      - /tmp:uid=1000,gid=1000,mode=1777
+      - /run/nginx-nodejs:uid=1000,gid=1000,mode=0700,size=128m
+      - /tmp:uid=1000,gid=1000,mode=1777,size=64m
     volumes:
       - app-logs:/var/lib/nginx-nodejs
 
@@ -171,6 +171,19 @@ Application caches need their own writable mounts.
 
 Put an ingress proxy in front for external TLS. Do not expose port 8080 directly.
 
+### Memory and tmpfs
+
+Files on a tmpfs count against the container's memory limit, and a tmpfs without `size=` may
+grow to half of the host's RAM. Keep the `size=` options shown here. Nginx buffers each request
+body completely (in `/run/nginx-nodejs` once it outgrows memory) before Node sees it, so a slow
+upload never occupies your application. When the tmpfs is full, further uploads get `500`.
+Plan the limit as the app heap, plus about 160 MB for Nginx and the helpers, plus what the two
+tmpfs mounts may hold. For bigger or more concurrent uploads raise
+`NGINX_CLIENT_MAX_BODY_SIZE`, `size=` and the memory limit together.
+
+Responses are never written to disk: Nginx buffers up to about 128 KiB per request in memory and
+reads a larger response from Node at the client's pace.
+
 ### Hardened deployment
 
 The image runs with all of this applied. `tests.sh` starts its fixture container with exactly
@@ -184,8 +197,8 @@ docker run -d --init --name nginx-nodejs-demo \
   --cap-drop ALL \
   --security-opt no-new-privileges \
   --pids-limit 256 \
-  --tmpfs /run/nginx-nodejs:noexec,nosuid,nodev,uid=1000,gid=1000,mode=0700 \
-  --tmpfs /tmp:noexec,nosuid,nodev,uid=1000,gid=1000,mode=1777 \
+  --tmpfs /run/nginx-nodejs:noexec,nosuid,nodev,uid=1000,gid=1000,mode=0700,size=128m \
+  --tmpfs /tmp:noexec,nosuid,nodev,uid=1000,gid=1000,mode=1777,size=64m \
   -v nginx-nodejs-logs:/var/lib/nginx-nodejs \
   -p 127.0.0.1:8080:8080 lotuswebagency/nginx-nodejs
 ```
@@ -204,8 +217,8 @@ services:
     pids_limit: 256
     stop_grace_period: 45s
     tmpfs:
-      - /run/nginx-nodejs:noexec,nosuid,nodev,uid=1000,gid=1000,mode=0700
-      - /tmp:noexec,nosuid,nodev,uid=1000,gid=1000,mode=1777
+      - /run/nginx-nodejs:noexec,nosuid,nodev,uid=1000,gid=1000,mode=0700,size=128m
+      - /tmp:noexec,nosuid,nodev,uid=1000,gid=1000,mode=1777,size=64m
     volumes:
       - app-logs:/var/lib/nginx-nodejs
 ```
@@ -231,18 +244,31 @@ spec:
         readOnlyRootFilesystem: true
         capabilities:
           drop: [ALL]
+      startupProbe:
+        httpGet: { path: /healthz, port: 8080 }
+        periodSeconds: 1
+        failureThreshold: 30
+      readinessProbe:
+        httpGet: { path: /healthz, port: 8080 }
+        periodSeconds: 5
+      livenessProbe:
+        exec:
+          command: [env, -u, NODE_OPTIONS, node, --max-semi-space-size=1, --max-old-space-size=32, /etc/nginx-nodejs/healthcheck.mjs]
+        periodSeconds: 10
+        timeoutSeconds: 5
       volumeMounts:
         - { name: run, mountPath: /run/nginx-nodejs }
         - { name: tmp, mountPath: /tmp }
         - { name: state, mountPath: /var/lib/nginx-nodejs }
   volumes:
-    - { name: run, emptyDir: { medium: Memory } }
-    - { name: tmp, emptyDir: { medium: Memory } }
+    - { name: run, emptyDir: { medium: Memory, sizeLimit: 128Mi } }
+    - { name: tmp, emptyDir: { medium: Memory, sizeLimit: 64Mi } }
     - { name: state, emptyDir: {} }
 ```
 
 Use a persistent volume for `state` if the Loki queue must survive a pod restart. Your
-application may need more writable mounts for its own caches.
+application may need more writable mounts for its own caches. Kubernetes ignores the image's
+`HEALTHCHECK`, hence the probes; use your `NODE_HEALTH_PATH` in the `httpGet` ones.
 
 ## Use your application
 
@@ -268,7 +294,9 @@ build, install dependencies, generate assets or prune your runtime closure.
 Your application must:
 
 - listen on `HOST` and `PORT`. The image sets `HOST=127.0.0.1` and `PORT=$NODE_PORT` for
-  the Node child.
+  the Node child. It also sets `HOSTNAME=127.0.0.1`, which Next.js standalone listens on, unless
+  you set `HOSTNAME` yourself to something other than the container's host name. Use
+  `os.hostname()` if your application needs the container or pod name.
 - return `200` at `NODE_HEALTH_PATH` (default `/healthz`). If your application has no such
   route, set the variable to a lightweight route such as `/`.
 
@@ -278,6 +306,10 @@ command strings are not supported and fail at startup with exit code 78. For dev
 copy the dev dependencies into a derived runtime, set `RUNTIME_MODE=dev` and run the
 framework's Node CLI directly. Install and bootstrap steps belong to your Dockerfile.
 `RUNTIME_MODE` changes routing only; set `NODE_ENV=development` yourself.
+
+The Node child runs with `umask 077`, so files and directories it creates are private to UID
+1000. If another container or user must read them, call `process.umask(0o022)` in your
+application.
 
 The Node child inherits the container environment. Secrets passed as plain environment
 variables are visible to your application. See [Send to Loki](#send-to-loki) for the
@@ -291,12 +323,13 @@ variables are visible to your application. See [Send to Loki](#send-to-loki) for
 | `STATIC_ROOT` | `/app/public` | Nginx static root. May contain dot directories such as `.output` |
 | `NODE_PORT` | `3000` | 1024 to 65535, excluding 8080 |
 | `NODE_HEALTH_PATH` | `/healthz` | Absolute path that must return `200` from Node and from the public listener |
-| `RUNTIME_MODE` | `prod` | `prod`: static files first, then Node. `dev`: proxy every request to Node |
+| `RUNTIME_MODE` | `prod` | `prod`: static files first, then Node. `dev`: proxy every request to Node, with no path blocks; for development only |
 | `APP_ENV` | `production` | Loki `environment` label |
 | `NODE_ENV` | `production` | Node application environment, independent of routing mode |
 | `LOG_SERVICE` | `nginx-nodejs` | Service name in log events, the collector filter and the Loki `service` label |
 | `PUBLIC_SCHEME` | `http` | `http` or `https`. Sent to Node as `X-Forwarded-Proto` |
 | `INGRESS_TRUSTED_IPS` | empty | Comma-separated IPs or CIDRs of trusted ingress proxies. None are trusted by default |
+| `NGINX_CLIENT_MAX_BODY_SIZE` | `51m` | Largest request body, as a positive number of bytes or with a `k`, `m` or `g` suffix; overrides `client_max_body_size` in `nginx.conf`. See [Memory and tmpfs](#memory-and-tmpfs) |
 | `NGINX_WORKER_PROCESSES` | from the CPU limit | Integer 1 to 64, or `auto`. Unset: `ceil(quota / period)` from cgroup v2 `cpu.max` (so `--cpus 1.5` gives 2), capped at the CPUs the container may use; with no quota, all of them |
 | `NGINX_WORKER_CONNECTIONS` | `4096` | Integer 64 to 65535. `worker_rlimit_nofile` is set to twice this plus 256, within the hard limit |
 | `NODE_MAX_OLD_SPACE_SIZE` | derived | Integer MB (at least 16) or `off`. Sets `--max-old-space-size` for the application only. Unset: with a cgroup v2 memory limit, (limit - 160 MB) x 0.75, where 160 MB is the allowance for Nginx and the helper processes (floor 64 MB; 512 MB gives 264 MB); with no limit, V8's default. Skipped when `NODE_OPTIONS` (any spelling, such as `--max_old_space_size`) or the command already sets the flag |
@@ -309,20 +342,26 @@ letters, digits and `_ . / -`, with no `..` component. Loki variables are listed
 
 Runtime configuration is generated in `/run/nginx-nodejs` at every start. To change the
 Nginx, proxy or route templates, edit the files under `/etc/nginx-nodejs` in a derived
-image, not the generated copies.
+image, not the generated copies. A derived `proxy.conf` or routes file keeps its own rules: copy
+the `X-Forwarded-Host`, `X-Forwarded-Port`, `X-Real-IP` and `Forwarded` lines into your
+`proxy.conf` to get the header handling described below.
 
-Nginx replaces the forwarded headers it sends to Node. `X-Forwarded-For` is the client
-address Nginx sees: the TCP peer, or, for peers in `INGRESS_TRUSTED_IPS`, the address the
-ingress put in `X-Forwarded-For`. A client cannot forge it. `X-Forwarded-Proto` is
-`PUBLIC_SCHEME`. Node should trust only its local Nginx proxy.
+Nginx replaces the forwarded headers it sends to Node. `X-Forwarded-For` and `X-Real-IP` are
+the client address Nginx sees: the TCP peer, or, for peers in `INGRESS_TRUSTED_IPS`, the address
+the ingress put in `X-Forwarded-For`. A client cannot forge it. `X-Forwarded-Proto` is
+`PUBLIC_SCHEME`. `X-Forwarded-Host` is the `Host` header and `X-Forwarded-Port` is not sent,
+except that a trusted ingress's own `X-Forwarded-Host` and `X-Forwarded-Port` are kept.
+`Forwarded` is always removed. Node should trust only its local Nginx proxy.
 
 Your application's CSP, Permissions-Policy and HSTS headers pass through. The image sets
 `X-Content-Type-Options: nosniff`, `X-Frame-Options: SAMEORIGIN`,
 `Referrer-Policy: strict-origin-when-cross-origin`, `X-Request-ID` and `Cache-Control` on
 every response. If Node sends any of those five, Nginx replaces it; Node's `X-Request-ID`
 and `Cache-Control` values are reused. WebSocket and other `Upgrade` requests are
-forwarded to Node. Request bodies up to 51 MiB are accepted. Nginx waits up to 5 seconds to connect to Node
-and 60 seconds for a response.
+forwarded to Node. Request bodies up to `NGINX_CLIENT_MAX_BODY_SIZE` (51 MiB) are accepted.
+Nginx waits up to 5 seconds to connect to Node and 60 seconds for a response. Response headers
+of up to 16 KiB fit. For server-sent events and other responses that must arrive as they are
+written, send `X-Accel-Buffering: no` from your application.
 
 Nginx keeps up to 32 idle connections per worker open to Node and reuses them, closing
 an idle one after 4 seconds. Node's default `server.keepAliveTimeout` is 5 seconds; if your
@@ -350,11 +389,16 @@ request.
   `no-store`.
 - Every `4xx` and `5xx` response gets `no-store`.
 
-Requests are rejected with `404` for any path that has a dot-prefixed segment, or a
-`dist`, `src`, `node_modules` or `cache` segment, for source maps (`.map`), and for direct
-requests to `.br` and `.gz` files. In `dev` mode the same dot, `src`, `node_modules`,
-`cache` and `.map` rules apply, and `/dist` and `/cache` at the root and `dist/server`
-are blocked too.
+Requests are rejected with `404` for any path that has a dot-prefixed or `node_modules`
+segment, for source maps (`.map`), and for direct requests to `.br` and `.gz` files. The one
+exception to the dot rule is the root `/.well-known/`: a file there is served, anything else
+reaches Node. Paths with a `dist`, `src` or `cache` segment are never served as static files:
+they go to Node, and under `/assets/` they are `404`. `dev` mode blocks nothing and serves no
+static files: every request goes to your development server, WebSocket upgrades for hot reload
+included, so never expose it.
+
+`.mjs` files are served as JavaScript and `.apk` files as
+`application/vnd.android.package-archive`.
 
 Responses of types text, CSS, JavaScript, JSON, XML and SVG of at least 512 bytes are
 compressed at request time with Brotli (level 4) or gzip (level 5). **Precompress your
@@ -378,7 +422,9 @@ under `/etc/nginx-nodejs`.
 ## Logs
 
 The pipeline is: application and Nginx output, a sanitizing wrapper, bounded `s6-log`
-files, Fluent Bit filters, Loki. Secrets are removed before anything is written to disk.
+files, Fluent Bit filters, Loki. The same sanitized lines go to the container's output
+(`docker logs`, `kubectl logs`). Known secret patterns are removed before anything is written,
+on a best-effort basis.
 
 This is not transparent JSON forwarding. The wrapper keeps only these event names:
 `http_request`, `runtime_error`, `browser_error`, `sentry_delivery` and `nginx_request`.
@@ -394,14 +440,17 @@ Everything else becomes a bounded diagnostic:
 - Structured output with an unknown event is replaced by a fixed "unrecognized structured
   output omitted" message. Its values are never copied.
 - Unstructured lines are scrubbed (query strings, bearer and basic tokens, URL
-  credentials, values next to `token`, `key`, `secret`, `password`, `dsn` or `auth`, email
-  addresses, IP addresses, long digit runs) and cut to 512 characters.
-- A quoted credential assignment discards the rest of the line, including incomplete JSON
-  fragments.
+  credentials, values next to `token`, `key`, `secret`, `password`, `passwd`, `pwd`, `session`,
+  `credential`, `dsn` or `auth`, email addresses, IP addresses, long digit runs) and cut to 512
+  characters.
+- `Authorization`, `Cookie` and `Set-Cookie` values, and quoted credential assignments, discard
+  the rest of the line, including incomplete JSON fragments.
 - Each process emits at most 30 diagnostics per minute. Lines over 16 KiB are omitted.
 
 Nginx access events carry only the request ID, method, status and duration. They never
-include the URL, client address or headers.
+include the URL, client address or headers. A `requestId` is logged when it is 16 to 40
+hexadecimal characters or hyphens; an application `X-Request-ID` of another shape is still sent
+to the client, and the event is logged without it.
 
 Redaction is a bounded heuristic. It does not make arbitrary application output safe to log.
 Do not log credentials or sensitive request data.
@@ -471,9 +520,13 @@ loopback-only `/__container_health` route, and, when `LOKI_ENABLED=1`, the Fluen
 process. External Loki availability is not a health condition.
 
 If Node or Nginx exits, the container stops with exit code 1. If the collector fails, only
-the collector restarts, after 5 seconds. On `SIGTERM` the supervisor stops every service.
-Nginx drains connections on `QUIT`. Node and Nginx get 15 seconds before a kill, the
-collector 10. Allow 45 seconds in total (`--stop-timeout 45`, `stop_grace_period: 45s`).
+the collector restarts, after 5 seconds. On `SIGTERM` Nginx first stops accepting connections
+and finishes the requests in flight while Node keeps running. After at most 5 seconds Node gets
+`SIGTERM` too, while Nginx keeps draining; each has 15 seconds before a kill, the collector 10.
+Requests longer than 5 seconds, streams and WebSockets therefore depend on your application's own
+`SIGTERM` handling: stop the server there and finish or close them. Without a handler Node exits
+at once. An application that exits promptly stops within Docker's default 10 seconds; allow 45
+(`--stop-timeout 45`, `stop_grace_period: 45s`) so that slower ones can finish.
 
 ## Security and provenance
 
@@ -517,12 +570,13 @@ which are compiled from source. Their versions are recorded in the image labels
 `.github/workflows/ci.yml` is a thin caller of the shared reusable workflow in
 [`LotusWebAgency/docker-images-workflows`](https://github.com/LotusWebAgency/docker-images-workflows), pinned to
 `@v1`, with a matrix of two Node.js majors (24, 26) by two targets (`runtime`, `builder`):
-four builds, each tested with `NODE_MAJOR` set so the image must run that major.
+four builds, each tested with `NODE_MAJOR` set so the image must run that major, and each
+also built for arm64 and run with `TESTS=smoke` under QEMU.
 
 1. A `verify-base` job checks the Cosign signature of the pinned Wolfi digest. Then pull
-   requests build `linux/amd64`, run `tests.sh` against the built image (the arm64 build only runs
-   on publish), then the Trivy
-   vulnerability, KEV and license gates. Nothing is published.
+   requests build `linux/amd64`, run `tests.sh` against the built image, run the smoke subset
+   against an arm64 build, then the Trivy vulnerability, KEV and license gates. Nothing is
+   published.
 2. Merging to `main` publishes the major tags (`24`, `26`, `24-builder`, `26-builder`), `latest`
    and `builder` (Node.js 26) and the version tags, with the SBOM,
    provenance and Cosign signature, and syncs [DOCKERHUB.md](DOCKERHUB.md) to the Docker Hub
@@ -538,7 +592,14 @@ four builds, each tested with `NODE_MAJOR` set so the image must run that major.
 Runtime checks:
 
 - Rootless UID 1000 and no setuid or setgid files.
-- The full healthcheck passes.
+- The full healthcheck passes, also for an app that sets `process.title`.
+- In-flight requests complete on stop, and stopping stays within the documented time, also with
+  an open WebSocket.
+- A killed Nginx master stops the container, and a derived `nginx.conf` from an earlier release
+  still works.
+- Ten unread downloads and ten stalled uploads under a 512 MB limit.
+- `dev` mode routing, `/.well-known/`, forwarded headers, MIME types, large response headers,
+  body size limits and the app's `HOSTNAME`.
 - The demo Node route and a static file.
 - A custom command line, `NODE_PORT`, `NODE_HEALTH_PATH` and `STATIC_ROOT`.
 - Immutable `/assets/` against revalidating static files, and `no-store` for uncached and
@@ -575,8 +636,11 @@ Runtime checks:
 Builder checks: Node, npm, zip, zstd and brotli present, UID 1000, no Nginx. With `NODE_MAJOR` set, both
 targets also assert that the image runs that Node.js major.
 
+`TESTS=smoke` is the subset run for arm64 under QEMU: binary hardening, routing, compression,
+types, Loki delivery and a clean stop, without the healthcheck.
+
 Not covered by the automated tests: Loki over TLS or with basic authentication against a
-real server, and `linux/arm64` on native hardware or in CI. Startup does validate the generated collector
+real server, and `linux/arm64` on native hardware. Startup does validate the generated collector
 configuration with `fluent-bit --dry-run`.
 
 ## Build locally
