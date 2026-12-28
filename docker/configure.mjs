@@ -125,6 +125,7 @@ function fileLimit(connections) {
 }
 writeFileSync('/run/nginx-nodejs/nginx.conf', readFileSync('/etc/nginx-nodejs/nginx.conf', 'utf8').replaceAll('__STATIC_ROOT__', staticRoot).replaceAll('__CLIENT_MAX_BODY_SIZE__', bodySetting).replaceAll('__LOG_SERVICE__', logService).replaceAll('__NODE_PORT__', String(Number(nodePort))).replaceAll('__WORKER_PROCESSES__', workerProcesses()).replaceAll('__WORKER_CONNECTIONS__', String(Number(connectionsSetting))).replaceAll('__WORKER_RLIMIT_NOFILE__', String(fileLimit(Number(connectionsSetting)))));
 writeFileSync('/run/nginx-nodejs/ingress.conf', `${ingress.map(ip => `set_real_ip_from ${ip};`).join('\n')}\nreal_ip_header X-Forwarded-For;\nreal_ip_recursive off;\n`);
+writeFileSync('/run/nginx-nodejs/ingress.geo', ingress.map(ip => `${ip} 1;\n`).join(''));
 writeFileSync('/run/nginx-nodejs/proxy.conf', readFileSync('/etc/nginx-nodejs/proxy.conf', 'utf8').replace('__PUBLIC_SCHEME__', publicScheme));
 writeFileSync('/run/nginx-nodejs/routes.conf', readFileSync(`/etc/nginx-nodejs/routes.${mode}.conf`));
 if (enabled === '0') writeFileSync('/run/nginx-nodejs/service/collector/down', '');
