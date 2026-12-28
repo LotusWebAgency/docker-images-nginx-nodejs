@@ -166,6 +166,11 @@ COPY --from=nginx-brotli /build/headers-more/LICENSE /usr/share/licenses/headers
 RUN printf 'user node;\nerror_log stderr;\nload_module /usr/lib/nginx/modules/ngx_http_brotli_filter_module.so;\nload_module /usr/lib/nginx/modules/ngx_http_brotli_static_module.so;\nload_module /usr/lib/nginx/modules/ngx_http_headers_more_filter_module.so;\npid /tmp/nginx.pid;\nevents {}\nhttp {}\n' > /tmp/modules.conf \
     && nginx -t -e stderr -c /tmp/modules.conf \
     && rm /tmp/modules.conf
+# Types missing from the packaged mime.types; the greps fail the build if its layout changes.
+RUN sed -i -e 's|^\( *application/javascript  *\)js;|\1js mjs;|' \
+        -e 's|^}|    application/vnd.android.package-archive          apk;\n}|' /etc/nginx/mime.types \
+    && grep -q 'js mjs;' /etc/nginx/mime.types \
+    && grep -q 'package-archive  *apk;' /etc/nginx/mime.types
 COPY docker/ /etc/nginx-nodejs/
 COPY LICENSE /usr/share/licenses/nginx-nodejs/LICENSE
 COPY --chown=node:node examples/demo/ /usr/share/nginx-nodejs/demo/
