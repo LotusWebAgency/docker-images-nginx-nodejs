@@ -12,7 +12,8 @@ async function processStatus(pid, command) {
   const actualCommand = stat.slice(stat.indexOf('(') + 1, end);
   // The main thread's comm differs by Node release: node (22), MainThread (24), node-MainThread (26).
   const nodeNames = ['node', 'MainThread', 'node-MainThread'];
-  if (!(actualCommand === command || command === 'node' && nodeNames.includes(actualCommand)) || !/^[RSDI]$/.test(fields[0])) throw new Error();
+  const named = command === '*' || actualCommand === command || command === 'node' && nodeNames.includes(actualCommand);
+  if (!named || !/^[RSDI]$/.test(fields[0])) throw new Error();
   return { parent: fields[1] };
 }
 async function serviceHealthy(name, command, childCommand, requireReady = false) {
@@ -50,7 +51,9 @@ async function httpHealthy(port, path) {
 const checks = [
   ['supervisor', supervisorHealthy()],
   ['nginx', serviceHealthy('nginx', 'node', 'nginx')],
-  ['node', serviceHealthy('node', 'node', 'node')],
+  // The application may rename itself (process.title, as Next.js does) or be a wrapper, so it is
+  // identified as the only child of its supervised parent, under any name.
+  ['node', serviceHealthy('node', 'node', '*')],
   ['nginx-events', serviceHealthy('nginx-events', 'node')],
   ['node-log', serviceHealthy('node/log', 's6-log', undefined, true)],
   ['nginx-log', serviceHealthy('nginx-events/log', 's6-log', undefined, true)],
