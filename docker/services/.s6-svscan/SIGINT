@@ -1,5 +1,6 @@
 #!/bin/sh
-# Nginx stops accepting and drains first, while the app still answers; its timeout-kill bounds the wait.
+# Nginx stops accepting and drains first, while the app still answers. After 5 s the app gets SIGTERM
+# too and Nginx keeps draining, so that open WebSockets cannot use up the stop timeout.
 touch /run/nginx-nodejs/stopping
-s6-svc -wD -T 16000 -d /run/nginx-nodejs/service/nginx
+s6-svc -wD -T 5000 -d /run/nginx-nodejs/service/nginx
 exec s6-svscanctl -t /run/nginx-nodejs/service
