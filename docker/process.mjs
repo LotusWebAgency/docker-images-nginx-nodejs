@@ -1,5 +1,6 @@
 import { spawn, spawnSync } from 'node:child_process';
-import { readFileSync, writeFileSync, chmodSync } from 'node:fs';
+import { readFileSync, writeFileSync, chmodSync, renameSync } from 'node:fs';
+import { hostname } from 'node:os';
 import { createLimiter, nginxError, scrub } from './scrub.mjs';
 import { collectorPaths } from './collector-paths.mjs';
 
@@ -110,6 +111,9 @@ if (service === 'node') {
   if (options) environment.NODE_OPTIONS = options;
 }
 const [command, args] = commands[service];
+  // Next.js standalone listens on HOSTNAME, which the container runtime sets to the container's own
+  // host name. Only a value that differs from it was set by the user.
+  if (!environment.HOSTNAME || environment.HOSTNAME === hostname()) environment.HOSTNAME = '127.0.0.1';
 const child = spawn(command, args, { cwd: service === 'node' ? app : '/', env: environment, stdio: ['ignore', 'pipe', 'pipe'] });
 for (const stream of [child.stdout, child.stderr]) {
   let pending = '';
