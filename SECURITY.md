@@ -21,7 +21,7 @@ Every build (pull request, merge to `main`, weekly rebuild) runs the shared pipe
   Vulnerabilities catalog, fixable or not, and on AGPL-licensed packages. Findings accepted
   rather than fixed are recorded in a root `.trivyignore` with a reason and an expiry date. It
   currently accepts four Node 24 CVEs (nodejs-24 24.22.3-r2; fixed in Node 24.24.0, which
-  Wolfi has not packaged yet) until 2026-12-28.
+  Wolfi has not packaged yet) until 2027-01-11.
 - Before the build, a `verify-base` job checks the Cosign signature of the pinned Wolfi base
   digest against Chainguard's release workflow identity.
 - Pull requests build, test and scan without publishing. Only a merge to `main` publishes.
