@@ -68,11 +68,12 @@ a fixed one.
   `X-Forwarded-For`.
   Port 8080 is the one public listener, meant to sit behind an ingress proxy that
   terminates TLS.
-- Nginx replaces `X-Forwarded-For` and `X-Forwarded-Proto` before Node sees them. Client
-  addresses are taken from `X-Forwarded-For` only for peers listed in
-  `INGRESS_TRUSTED_IPS`, which is empty by default.
-- Dot paths, source and dependency directories, source maps and direct `.br` and `.gz`
-  requests return `404`.
+- Nginx replaces `X-Forwarded-For`, `X-Forwarded-Proto` and `X-Real-IP` before Node sees them
+  and removes `Forwarded`. Client addresses, `X-Forwarded-Host` and `X-Forwarded-Port` are taken
+  from the request only for peers listed in `INGRESS_TRUSTED_IPS`, which is empty by default.
+- In `prod` mode, dot paths (except the root `/.well-known/`), `node_modules`, source maps and
+  direct `.br` and `.gz` requests return `404`, and `dist`, `src` and `cache` paths are never
+  served as static files. `dev` mode blocks nothing and must not be exposed.
 - Log fields are allowlisted before they reach disk. Unrecognized JSON is omitted, not
   copied. The tests check that secret canaries do not appear in the persisted logs.
 - Loki certificate and host name verification are always on. Generated collector
@@ -80,7 +81,7 @@ a fixed one.
 
 ## Boundaries
 
-- **Log redaction is a heuristic.** It removes known patterns from unstructured output and
+- **Log redaction is a best-effort heuristic.** It removes known patterns from unstructured output and
   allowlists structured fields. It cannot make arbitrary application output safe. Do not
   log credentials or sensitive request data.
 - **Environment variables reach your application.** The Node child inherits the container
@@ -95,7 +96,7 @@ a fixed one.
   `com.lotuswebagency.headers-more.commit`.
   Check those against upstream advisories yourself.
 - **Not covered by automated tests:** Loki over TLS and with basic authentication against a
-  real server, and `linux/arm64` on native hardware or in CI. Delivery with bearer authentication is tested against a
+  real server, and `linux/arm64` on native hardware (CI runs a smoke subset under QEMU). Delivery with bearer authentication is tested against a
   mock server. These paths are implemented and validated at startup, but treat them as
   unproven until you have tried them against your own Loki.
 - **Loki delivery is not lossless.** The queue is bounded and the oldest chunks are evicted

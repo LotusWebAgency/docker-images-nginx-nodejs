@@ -12,12 +12,13 @@ Your code, build tooling and CI stay in your project; you only copy the build ou
   `.gz` siblings, immutable caching for `/assets/`, and falls back to Node for everything else.
 - **Rootless and hardened.** Every process runs as UID 1000. Read-only root, all capabilities
   dropped, `no-new-privileges` and `noexec` tmpfs are tested on every release.
-- **Safe defaults.** Security headers on every response, forged `X-Forwarded-For` rejected, source
-  maps, dot files and `node_modules` blocked.
+- **Safe defaults.** Security headers on every response, forged forwarding headers replaced,
+  source maps, dot files (except `/.well-known/`) and `node_modules` blocked.
 - **Sized to the container.** Nginx workers follow the CPU quota and the V8 heap follows the memory
   limit.
-- **Sanitized logs.** Tokens, passwords, emails and IP addresses are scrubbed before anything is
-  written. Optional Fluent Bit delivery to Loki with a disk queue.
+- **Sanitized logs.** Tokens, passwords, cookies, emails and IP addresses are scrubbed before
+  anything is written, on a best-effort basis. Optional Fluent Bit delivery to Loki with a disk
+  queue.
 - **Verifiable.** Trivy-gated (no fixable HIGH or CRITICAL findings), Cosign-signed, with an SBOM
   and SLSA provenance. Rebuilt weekly on a digest-pinned Wolfi base.
 
@@ -31,8 +32,8 @@ Try the built-in demo app:
 
 ```sh
 docker run -d --init --read-only --stop-timeout 45 \
-  --tmpfs /run/nginx-nodejs:uid=1000,gid=1000,mode=0700 \
-  --tmpfs /tmp:uid=1000,gid=1000,mode=1777 \
+  --tmpfs /run/nginx-nodejs:uid=1000,gid=1000,mode=0700,size=128m \
+  --tmpfs /tmp:uid=1000,gid=1000,mode=1777,size=64m \
   -v app-logs:/var/lib/nginx-nodejs \
   -p 127.0.0.1:8080:8080 lotuswebagency/nginx-nodejs
 ```
@@ -52,7 +53,8 @@ ENV STATIC_ROOT=/app/dist/client
 CMD ["node", "dist/server/entry.mjs"]
 ```
 
-Your app must listen on `HOST` and `PORT` (set by the image) and answer `200` on `/healthz`
+Your app must listen on `HOST` and `PORT` (set by the image, as is `HOSTNAME=127.0.0.1` for Next.js
+standalone) and answer `200` on `/healthz`
 (or set `NODE_HEALTH_PATH`). The command must start with `node`; `npm start` is not supported.
 Put a TLS-terminating proxy in front and do not expose port 8080 directly.
 
@@ -65,8 +67,8 @@ Put a TLS-terminating proxy in front and do not expose port 8080 directly.
 | `builder`, `26-builder`, `24-builder` | Build stage: Node.js, npm, zip, zstd and brotli; no Nginx |
 
 Use the same major in both stages. Version tags are read from the built image. Platforms:
-`linux/amd64` and `linux/arm64` (the CI gate tests amd64 only; arm64 is checked under QEMU emulation before
-a release, not on native hardware).
+`linux/amd64` and `linux/arm64` (CI runs the full tests on amd64 and a smoke subset on arm64 under
+QEMU emulation, not on native hardware).
 Node.js 22 tags are frozen and get no updates. Pin a major or `@sha256:...` in
 production: `latest` moves to a new major when one is added.
 
@@ -78,10 +80,11 @@ production: `latest` moves to a new major when one is added.
 | `APP_DIR` | `/app` | Working directory of the Node process |
 | `NODE_PORT` | `3000` | Port Node listens on, loopback only |
 | `NODE_HEALTH_PATH` | `/healthz` | Route that must return `200` |
-| `RUNTIME_MODE` | `prod` | `prod`: static first, then Node. `dev`: everything to Node |
+| `RUNTIME_MODE` | `prod` | `prod`: static first, then Node. `dev`: everything to Node, no path blocks |
 | `NODE_ENV` | `production` | Passed to your app |
 | `PUBLIC_SCHEME` | `http` | `https` behind a TLS proxy; sent as `X-Forwarded-Proto` |
-| `INGRESS_TRUSTED_IPS` | empty | IPs or CIDRs of proxies allowed to set `X-Forwarded-For` |
+| `INGRESS_TRUSTED_IPS` | empty | IPs or CIDRs of proxies allowed to set `X-Forwarded-For`, `-Host`, `-Port` |
+| `NGINX_CLIENT_MAX_BODY_SIZE` | `51m` | Largest request body |
 | `NGINX_WORKER_PROCESSES` | from the CPU quota | Nginx workers, 1 to 64 or `auto` |
 | `NODE_MAX_OLD_SPACE_SIZE` | from the memory limit | V8 heap in MB, or `off` |
 | `LOG_SERVICE`, `APP_ENV` | `nginx-nodejs`, `production` | Log and Loki labels |
@@ -97,7 +100,8 @@ reference, caching rules and the log contract:
 ## Image facts
 
 - Port `8080` (Nginx). Built-in healthcheck. User `node`, UID 1000.
-- Logs are written to `/var/lib/nginx-nodejs/logs/`, not `docker logs`. Mount a volume there.
+- Logs go to `/var/lib/nginx-nodejs/logs/` and to `docker logs`. Mount a volume there.
+- tmpfs contents count against the memory limit: keep `size=` on the mounts.
 - Writable paths: `/run/nginx-nodejs`, `/tmp`, `/var/lib/nginx-nodejs`.
 - Allow 45 seconds to stop (`--stop-timeout 45`, `stop_grace_period: 45s`).
 - Precompress assets in your build (`brotli -k -q 11`, `gzip -k -9`) for zero CPU cost per request.
@@ -118,8 +122,8 @@ services:
       PUBLIC_SCHEME: https
       INGRESS_TRUSTED_IPS: 172.18.0.0/16
     tmpfs:
-      - /run/nginx-nodejs:noexec,nosuid,nodev,uid=1000,gid=1000,mode=0700
-      - /tmp:noexec,nosuid,nodev,uid=1000,gid=1000,mode=1777
+      - /run/nginx-nodejs:noexec,nosuid,nodev,uid=1000,gid=1000,mode=0700,size=128m
+      - /tmp:noexec,nosuid,nodev,uid=1000,gid=1000,mode=1777,size=64m
     volumes:
       - app-logs:/var/lib/nginx-nodejs
 volumes:
