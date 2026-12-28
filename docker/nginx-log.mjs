@@ -16,10 +16,11 @@ socket.on('message', buffer => {
   try {
     const message = buffer.toString('utf8');
     const value = JSON.parse(message.slice(message.indexOf('{')));
-    if (value.event !== 'nginx_request' || !/^[a-fA-F0-9-]{16,40}$/.test(value.requestId)) return;
+    if (value.event !== 'nginx_request') return;
+    const requestId = /^[a-fA-F0-9-]{16,40}$/.test(value.requestId) ? value.requestId : undefined;
     if (!['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS', 'OTHER'].includes(value.method)) return;
     if (!Number.isInteger(value.status) || value.status < 100 || value.status > 599 || !Number.isFinite(value.durationSeconds) || value.durationSeconds < 0) return;
-    process.stdout.write(`${JSON.stringify({ timestamp: new Date().toISOString(), service: logService, event: 'nginx_request', requestId: value.requestId, method: value.method, status: value.status, durationSeconds: value.durationSeconds })}\n`);
+    process.stdout.write(`${JSON.stringify({ timestamp: new Date().toISOString(), service: logService, event: 'nginx_request', requestId, method: value.method, status: value.status, durationSeconds: value.durationSeconds })}\n`);
   } catch {}
 });
 socket.bind(5514, '127.0.0.1');
