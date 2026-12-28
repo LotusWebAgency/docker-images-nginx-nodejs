@@ -139,8 +139,19 @@ child.on('error', () => {
   emit({ service: logService, event: 'process_start_failed', process: service });
   process.exitCode = 1;
 });
-child.on('close', (code, signal) => {
+let leftover;
+function finished(code, signal) {
+  clearTimeout(leftover);
   limiter.flush();
   emit({ timestamp: new Date().toISOString(), service: logService, event: 'process_exit', process: service, code, signal });
   process.exitCode = code === 0 ? 0 : 1;
+}
+child.on('close', finished);
+// Processes left behind by a dead child (the workers of a killed Nginx master) hold its pipes open, so
+// 'close' would never come. Exiting lets the s6 finish script kill the whole process group.
+child.on('exit', (code, signal) => {
+  leftover = setTimeout(() => {
+    finished(code, signal);
+    process.exit();
+  }, 1000).unref();
 });
