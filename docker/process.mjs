@@ -29,8 +29,10 @@ if (service === 'collector') {
   try {
     const config = JSON.parse(readFileSync('/run/nginx-nodejs/fluent-bit.yaml', 'utf8'));
     config.pipeline.inputs[0].path = collectorPaths().join(',');
-    writeFileSync('/run/nginx-nodejs/fluent-bit.yaml', JSON.stringify(config, null, 2), { mode: 0o600 });
-    chmodSync('/run/nginx-nodejs/fluent-bit.yaml', 0o600);
+    // Written aside first: a full tmpfs must not leave a truncated configuration behind.
+    writeFileSync('/run/nginx-nodejs/fluent-bit.new.yaml', JSON.stringify(config, null, 2), { mode: 0o600 });
+    chmodSync('/run/nginx-nodejs/fluent-bit.new.yaml', 0o600);
+    renameSync('/run/nginx-nodejs/fluent-bit.new.yaml', '/run/nginx-nodejs/fluent-bit.yaml');
   } catch { process.exit(78); }
 }
 const allowedEvents = new Set(['http_request', 'runtime_error', 'browser_error', 'sentry_delivery', 'nginx_request']);
@@ -109,11 +111,11 @@ delete environment.NODE_APP_OPTIONS;
 if (service === 'node') {
   const options = [appNodeOptions, appHeapOptions()].filter(Boolean).join(' ');
   if (options) environment.NODE_OPTIONS = options;
-}
-const [command, args] = commands[service];
   // Next.js standalone listens on HOSTNAME, which the container runtime sets to the container's own
   // host name. Only a value that differs from it was set by the user.
   if (!environment.HOSTNAME || environment.HOSTNAME === hostname()) environment.HOSTNAME = '127.0.0.1';
+}
+const [command, args] = commands[service];
 const child = spawn(command, args, { cwd: service === 'node' ? app : '/', env: environment, stdio: ['ignore', 'pipe', 'pipe'] });
 for (const stream of [child.stdout, child.stderr]) {
   let pending = '';

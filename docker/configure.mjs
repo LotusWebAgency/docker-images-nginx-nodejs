@@ -33,6 +33,8 @@ const workersSetting = process.env.NGINX_WORKER_PROCESSES || '';
 if (workersSetting && workersSetting !== 'auto' && !(/^[1-9]\d?$/.test(workersSetting) && Number(workersSetting) <= 64)) fail('NGINX_WORKER_PROCESSES must be an integer from 1 to 64 or auto');
 const connectionsSetting = process.env.NGINX_WORKER_CONNECTIONS || '4096';
 if (!/^\d{2,5}$/.test(connectionsSetting) || Number(connectionsSetting) < 64 || Number(connectionsSetting) > 65535) fail('NGINX_WORKER_CONNECTIONS must be an integer from 64 to 65535');
+const bodySetting = process.env.NGINX_CLIENT_MAX_BODY_SIZE || '51m';
+if (!/^[1-9]\d{0,9}[kKmMgG]?$/.test(bodySetting)) fail('NGINX_CLIENT_MAX_BODY_SIZE must be a positive size in bytes, k, m or g');
 const heapSetting = process.env.NODE_MAX_OLD_SPACE_SIZE || '';
 if (heapSetting && heapSetting !== 'off' && !(/^\d{1,6}$/.test(heapSetting) && Number(heapSetting) >= 16)) fail('NODE_MAX_OLD_SPACE_SIZE must be an integer of at least 16 (MB) or off');
 const healthPath = process.env.NODE_HEALTH_PATH || '/healthz';
@@ -121,7 +123,7 @@ function fileLimit(connections) {
     return /^\d+$/.test(hard) ? Math.min(wanted, Number(hard)) : wanted;
   } catch { return wanted; }
 }
-writeFileSync('/run/nginx-nodejs/nginx.conf', readFileSync('/etc/nginx-nodejs/nginx.conf', 'utf8').replaceAll('__STATIC_ROOT__', staticRoot).replaceAll('__LOG_SERVICE__', logService).replaceAll('__NODE_PORT__', String(Number(nodePort))).replaceAll('__WORKER_PROCESSES__', workerProcesses()).replaceAll('__WORKER_CONNECTIONS__', String(Number(connectionsSetting))).replaceAll('__WORKER_RLIMIT_NOFILE__', String(fileLimit(Number(connectionsSetting)))));
+writeFileSync('/run/nginx-nodejs/nginx.conf', readFileSync('/etc/nginx-nodejs/nginx.conf', 'utf8').replaceAll('__STATIC_ROOT__', staticRoot).replaceAll('__CLIENT_MAX_BODY_SIZE__', bodySetting).replaceAll('__LOG_SERVICE__', logService).replaceAll('__NODE_PORT__', String(Number(nodePort))).replaceAll('__WORKER_PROCESSES__', workerProcesses()).replaceAll('__WORKER_CONNECTIONS__', String(Number(connectionsSetting))).replaceAll('__WORKER_RLIMIT_NOFILE__', String(fileLimit(Number(connectionsSetting)))));
 writeFileSync('/run/nginx-nodejs/ingress.conf', `${ingress.map(ip => `set_real_ip_from ${ip};`).join('\n')}\nreal_ip_header X-Forwarded-For;\nreal_ip_recursive off;\n`);
 writeFileSync('/run/nginx-nodejs/proxy.conf', readFileSync('/etc/nginx-nodejs/proxy.conf', 'utf8').replace('__PUBLIC_SCHEME__', publicScheme));
 writeFileSync('/run/nginx-nodejs/routes.conf', readFileSync(`/etc/nginx-nodejs/routes.${mode}.conf`));
